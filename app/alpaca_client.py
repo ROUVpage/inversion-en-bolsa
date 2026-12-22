@@ -256,6 +256,39 @@ class AlpacaGateway:
     def account_equity(self) -> float:
         return float(self._trading_client().get_account().equity)
 
+    def account_summary(self) -> dict[str, Any]:
+        client = self._trading_client()
+        account = client.get_account()
+        positions = client.get_all_positions()
+        cash = float(account.cash)
+        equity = float(account.equity)
+        last_equity = float(account.last_equity)
+        day_pnl = equity - last_equity
+        return_pct = day_pnl / last_equity * 100 if last_equity > 0 else 0.0
+        assets_value = sum(abs(float(position.market_value)) for position in positions)
+        return {
+            "connected": True,
+            "mode": "Paper",
+            "currency": str(account.currency),
+            "cash": cash,
+            "assets_value": assets_value,
+            "equity": equity,
+            "last_equity": last_equity,
+            "session_pnl": day_pnl,
+            "session_return_pct": return_pct,
+            "positions": [
+                {
+                    "ticker": position.symbol,
+                    "quantity": float(position.qty),
+                    "current_price": float(position.current_price),
+                    "market_value": float(position.market_value),
+                    "unrealized_pnl": float(position.unrealized_pl),
+                    "unrealized_return_pct": float(position.unrealized_plpc) * 100,
+                }
+                for position in positions
+            ],
+        }
+
     def close_all_positions(self) -> dict[str, Any]:
         if not self.config["safety"]["paper_trading_default"]:
             raise RuntimeError("El cierre automático solo está habilitado para Paper Trading.")

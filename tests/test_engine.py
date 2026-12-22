@@ -222,6 +222,28 @@ class DecisionEngineTests(unittest.TestCase):
             gateway.submit_market_sell("QLD", 5, "hard-exit")
             self.assertEqual(fake_client.requests[-1].type, OrderType.MARKET)
 
+    def test_account_summary_reports_cash_positions_equity_and_session_return(self):
+        class FakeTradingClient:
+            def get_account(self):
+                return SimpleNamespace(cash="400", equity="1000", last_equity="950", currency="USD")
+
+            def get_all_positions(self):
+                return [SimpleNamespace(
+                    symbol="QLD", qty="3", current_price="200", market_value="600",
+                    unrealized_pl="30", unrealized_plpc="0.05",
+                )]
+
+        with patch.dict(os.environ, {"ALPACA_API_KEY": "paper-key", "ALPACA_SECRET_KEY": "paper-secret", "ALPACA_PAPER": "true"}):
+            gateway = AlpacaGateway(CONFIG)
+            gateway._client = FakeTradingClient()
+            summary = gateway.account_summary()
+        self.assertEqual(summary["cash"], 400)
+        self.assertEqual(summary["assets_value"], 600)
+        self.assertEqual(summary["equity"], 1000)
+        self.assertEqual(summary["session_pnl"], 50)
+        self.assertAlmostEqual(summary["session_return_pct"], 50 / 950 * 100)
+        self.assertEqual(summary["positions"][0]["unrealized_return_pct"], 5)
+
     def test_paper_start_recalculates_client_score_from_indicators(self):
         class PaperGateway:
             is_paper = True

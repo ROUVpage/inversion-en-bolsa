@@ -360,6 +360,43 @@ async function loadStatus() {
   }
 }
 
+function formatCurrency(value, currency = 'USD') {
+  return new Intl.NumberFormat('es-ES', { style: 'currency', currency, maximumFractionDigits: 2 }).format(value);
+}
+
+async function loadAccountSummary() {
+  try {
+    const account = await api('/api/account/summary');
+    const currency = account.currency || 'USD';
+    const sessionClass = account.session_pnl >= 0 ? 'positive' : 'negative';
+    $('#account-connection').textContent = `PAPER CONECTADO · ${currency}`;
+    $('#account-equity').textContent = formatCurrency(account.equity, currency);
+    $('#account-cash').textContent = formatCurrency(account.cash, currency);
+    $('#account-assets-value').textContent = formatCurrency(account.assets_value, currency);
+    $('#account-position-count').textContent = `${account.positions.length} posición${account.positions.length === 1 ? '' : 'es'} abierta${account.positions.length === 1 ? '' : 's'}`;
+    $('#account-return-pct').textContent = `${account.session_return_pct >= 0 ? '+' : ''}${formatNumber(account.session_return_pct)}%`;
+    $('#account-return-pct').className = sessionClass;
+    $('#account-session-pnl').textContent = `P&L diario: ${formatCurrency(account.session_pnl, currency)}`;
+    $('#account-session-pnl').className = sessionClass;
+    $('#account-updated').textContent = `Actualizado ${new Date().toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit' })} Madrid`;
+    $('#account-message').textContent = `Rentabilidad de sesión calculada respecto al equity de cierre anterior (${formatCurrency(account.last_equity, currency)}).`;
+    $('#account-positions-body').innerHTML = account.positions.length ? account.positions.map((position) => `<tr><td>${position.ticker}</td><td>${formatNumber(position.quantity, 4)}</td><td>${formatCurrency(position.current_price, currency)}</td><td>${formatCurrency(position.market_value, currency)}</td><td class="${position.unrealized_pnl >= 0 ? 'positive' : 'negative'}">${formatCurrency(position.unrealized_pnl, currency)}</td><td class="${position.unrealized_return_pct >= 0 ? 'positive' : 'negative'}">${position.unrealized_return_pct >= 0 ? '+' : ''}${formatNumber(position.unrealized_return_pct)}%</td></tr>`).join('') : '<tr><td colspan="6">No hay posiciones abiertas.</td></tr>';
+  } catch (error) {
+    $('#account-connection').textContent = 'SIMULACIÓN · SIN CONEXIÓN';
+    $('#account-equity').textContent = '--';
+    $('#account-cash').textContent = '--';
+    $('#account-assets-value').textContent = '--';
+    $('#account-position-count').textContent = 'No disponible';
+    $('#account-return-pct').textContent = '--';
+    $('#account-return-pct').className = '';
+    $('#account-session-pnl').textContent = 'P&L diario: --';
+    $('#account-session-pnl').className = '';
+    $('#account-updated').textContent = 'Esperando conexión Paper';
+    $('#account-message').textContent = error.message;
+    $('#account-positions-body').innerHTML = '<tr><td colspan="6">Sin datos de posiciones. Conecta una cuenta Paper de Alpaca.</td></tr>';
+  }
+}
+
 function attachEvents() {
   $$('.nav-link').forEach((button) => button.addEventListener('click', () => setView(button.dataset.view)));
   $$('[data-goto]').forEach((button) => button.addEventListener('click', () => setView(button.dataset.goto)));
@@ -404,6 +441,7 @@ function attachEvents() {
       showToast(`Cierre enviado. Posiciones: ${response.closed_positions.length}`);
     },
   }));
+  $('#account-refresh').addEventListener('click', loadAccountSummary);
   $('#simulation-start').addEventListener('click', async () => {
     try { await startExecution('simulation'); } catch (error) { showToast(error.message, true); }
   });
@@ -464,9 +502,11 @@ async function init() {
     renderClock();
     setInterval(renderClock, 1000);
     await loadStatus();
+    await loadAccountSummary();
     await loadExecution();
     await loadTracker();
     setInterval(loadStatus, 30000);
+    setInterval(loadAccountSummary, 30000);
     setInterval(loadExecution, 1000);
     setInterval(loadTracker, 15000);
   } catch (error) {

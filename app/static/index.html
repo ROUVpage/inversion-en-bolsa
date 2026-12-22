@@ -37,6 +37,20 @@
           <div><p class="eyebrow">MACRO STRATEGY · US SESSION</p><h1>Resumen de decisión</h1><p class="subhead">Señales, filtros operativos y selección única para la sesión.</p></div>
           <div class="session-badge"><span class="live-dot"></span><span id="session-label">ESPERANDO APERTURA</span></div>
         </div>
+        <section class="account-panel" aria-live="polite">
+          <div class="account-panel-heading"><div><p class="eyebrow">ALPACA PAPER · BALANCE ACTUAL</p><h2>Capital y posiciones</h2></div><div class="account-panel-actions"><span id="account-connection" class="soft-tag">SIMULACIÓN · SIN CONEXIÓN</span><button id="account-refresh" class="button button-quiet" type="button" title="Actualizar balance">Actualizar</button></div></div>
+          <div class="account-metrics">
+            <div class="account-metric"><span>CAPITAL TOTAL · EQUITY</span><b id="account-equity">--</b><small>efectivo + valor neto de cuenta</small></div>
+            <div class="account-metric"><span>EFECTIVO EN CUENTA</span><b id="account-cash">--</b><small>cash disponible/contable en Alpaca</small></div>
+            <div class="account-metric"><span>INVERTIDO EN ACTIVOS</span><b id="account-assets-value">--</b><small id="account-position-count">posiciones abiertas</small></div>
+            <div class="account-metric account-return"><span>RENTABILIDAD DE SESIÓN</span><b id="account-return-pct">--</b><small id="account-session-pnl">P&amp;L diario: --</small></div>
+          </div>
+          <div class="account-holdings">
+            <div class="account-holdings-heading"><h3>Valor actual de mis activos</h3><span id="account-updated">Conecta Paper para cargar balance</span></div>
+            <div class="table-wrap"><table class="risk-table account-table"><thead><tr><th>Ticker</th><th>Cantidad</th><th>Precio actual</th><th>Valor de mercado</th><th>P&amp;L no realizado</th><th>Rentabilidad</th></tr></thead><tbody id="account-positions-body"><tr><td colspan="6">Sin cuenta Paper conectada.</td></tr></tbody></table></div>
+          </div>
+          <p id="account-message" class="account-message">Añade credenciales Paper en `.env` para ver el balance real. La interfaz no inventa valores mientras está en Simulación.</p>
+        </section>
         <section class="time-ribbon" aria-label="Relojes y cuenta atrás">
           <div class="clock-block"><span class="clock-label">NUEVA YORK <b>ET</b></span><strong id="clock-et">--:--:--</strong><small id="date-et">--</small></div>
           <div class="clock-block"><span class="clock-label">MADRID <b>LOCAL</b></span><strong id="clock-madrid">--:--:--</strong><small id="date-madrid">--</small></div>

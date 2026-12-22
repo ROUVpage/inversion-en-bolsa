@@ -817,6 +817,16 @@ def get_config() -> dict[str, Any]:
     return CONFIG
 
 
+@app.get("/api/account/summary")
+def account_summary() -> dict[str, Any]:
+    try:
+        return GATEWAY.account_summary()
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"No se pudieron leer los datos de cuenta: {error}") from error
+
+
 @app.on_event("startup")
 async def start_execution_worker() -> None:
     EXECUTION.start_worker()
