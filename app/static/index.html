@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101513">
+  <title>Macro Desk | Alpaca USD</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="#overview" aria-label="Macro Desk inicio">
+        <span class="brand-mark">M</span>
+        <span><strong>MACRO<span class="brand-muted">/</span>DESK</strong><small>ALPACA · USD</small></span>
+      </a>
+      <nav class="main-nav" aria-label="Navegación principal">
+        <button class="nav-link active" data-view="overview">Resumen</button>
+        <button class="nav-link" data-view="calculator">Calculadora</button>
+        <button class="nav-link" data-view="library">Países</button>
+        <button class="nav-link" data-view="risk">Riesgo</button>
+        <button class="nav-link" data-view="connection">Conexión</button>
+      </nav>
+      <div class="top-actions">
+        <label class="fomc-control"><input id="fomc-toggle" type="checkbox"><span class="switch"></span><span>Día FOMC</span></label>
+        <span class="mode-pill" id="mode-pill"><i></i> SIMULACIÓN</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="view active" id="view-overview">
+        <div class="page-heading">
+          <div><p class="eyebrow">MACRO STRATEGY · US SESSION</p><h1>Resumen de decisión</h1><p class="subhead">Señales, filtros operativos y selección única para la sesión.</p></div>
+          <div class="session-badge"><span class="live-dot"></span><span id="session-label">ESPERANDO APERTURA</span></div>
+        </div>
+        <section class="time-ribbon" aria-label="Relojes y cuenta atrás">
+          <div class="clock-block"><span class="clock-label">NUEVA YORK <b>ET</b></span><strong id="clock-et">--:--:--</strong><small id="date-et">--</small></div>
+          <div class="clock-block"><span class="clock-label">MADRID <b>LOCAL</b></span><strong id="clock-madrid">--:--:--</strong><small id="date-madrid">--</small></div>
+          <div class="countdown-block"><span class="clock-label">SIGUIENTE HITO</span><strong id="countdown">--:--:--</strong><small id="next-event">Cargando horario</small></div>
+          <div class="schedule-mini"><span>DATOS <b>08:30 ET</b></span><span>EVALUACIÓN <b id="eval-time">09:30:05 ET</b></span><span>CIERRE <b>15:52 ET</b></span></div>
+        </section>
+
+        <section class="recommendation" id="recommendation">
+          <div class="recommendation-copy"><span class="eyebrow">RECOMENDACIÓN FINAL · ÚNICA</span><h2 id="recommended-ticker">LIQUIDEZ</h2><p id="recommendation-detail">Introduce los indicadores macro para evaluar la sesión.</p></div>
+          <button class="button button-primary" data-goto="calculator">Evaluar señales <span aria-hidden="true">↗</span></button>
+        </section>
+
+        <div class="section-line"><h2>Universo operable</h2><span>umbral de entrada ≥ 60 · máximo 1 posición</span></div>
+        <section class="asset-grid" id="asset-grid" aria-live="polite"></section>
+        <section class="below-grid">
+          <div class="panel micro-panel"><div class="panel-heading"><div><p class="eyebrow">FILTROS DE APERTURA</p><h3>Microestructura</h3></div><span class="soft-tag">09:30:05 ET</span></div><div id="micro-summary" class="micro-summary"><p>Calcula los datos para comprobar los filtros de cada ETF.</p></div></div>
+          <div class="panel priorities-panel"><div class="panel-heading"><div><p class="eyebrow">ORDEN DE SELECCIÓN</p><h3>Prioridad de activos</h3></div><span class="soft-tag">UNA SOLA ENTRADA</span></div><ol class="priority-list"><li><span>01</span><b>QLD</b><small>Nasdaq-100 · 2x</small></li><li><span>02</span><b>USO</b><small>WTI · 1x</small></li><li><span>03</span><b>KRE</b><small>Bancos regionales</small></li><li><span>04</span><b>TLT</b><small>Treasuries 20+Y</small></li></ol></div>
+        </section>
+      </section>
+
+      <section class="view" id="view-calculator">
+        <div class="page-heading"><div><p class="eyebrow">INPUTS · REGLAS EXPLÍCITAS</p><h1>Calculadora macro</h1><p class="subhead">Introduce valores observados. Las comparaciones siguen los operadores del documento maestro.</p></div><button class="button button-quiet" id="clear-inputs">Limpiar datos</button></div>
+        <form id="macro-form">
+          <div id="indicator-groups" class="indicator-groups"></div>
+          <div class="calculator-footer"><p>Los bloques se topan en EE. UU. 70 pts, socios 25 pts y contexto 5 pts. Los vetos prevalecen sobre conflicto.</p><button class="button button-primary" type="submit">Calcular cuatro activos <span aria-hidden="true">↗</span></button></div>
+        </form>
+      </section>
+
+      <section class="view" id="view-library">
+        <div class="page-heading"><div><p class="eyebrow">BASE DE CONOCIMIENTO · 9 ECONOMÍAS</p><h1>Biblioteca macro</h1><p class="subhead">Factores por demanda/oferta agregada y horizonte de impacto.</p></div><span class="soft-tag" id="factor-count">0 factores</span></div>
+        <div class="filter-bar">
+          <label class="search-field"><span aria-hidden="true">⌕</span><input id="library-search" type="search" placeholder="Buscar factor o fuente…"></label>
+          <select id="country-filter" aria-label="Filtrar país"><option value="">Todos los países</option></select>
+          <select id="block-filter" aria-label="Filtrar tipo"><option value="">DA y OA</option><option value="DA">Demanda agregada</option><option value="OA">Oferta agregada</option></select>
+          <select id="impact-filter" aria-label="Filtrar impacto"><option value="">Todos los impactos</option><option value="high">Cambio grande</option><option value="context">Contexto / medio-largo</option></select>
+        </div>
+        <div id="library-results" class="library-results"></div>
+      </section>
+
+      <section class="view" id="view-risk">
+        <div class="page-heading"><div><p class="eyebrow">ALPACA · TAMAÑO Y PROTECCIÓN</p><h1>Gestión de riesgo</h1><p class="subhead">Dimensionamiento por pérdida máxima prevista y parámetros exactos por activo.</p></div><span class="soft-tag">USD · LONG</span></div>
+        <div class="risk-layout">
+          <div class="panel sizing-panel"><div class="panel-heading"><div><p class="eyebrow">SIMULADOR DE POSICIÓN</p><h3>Calcula tamaño</h3></div><span class="soft-tag">STOP INICIAL</span></div>
+            <form id="order-form" class="form-grid">
+              <label>Activo<select id="order-ticker"></select></label>
+              <label>Capital de cuenta (USD)<input id="account-capital" type="number" min="1" step="100" value="10000" required></label>
+              <label>Riesgo por operación (%)<input id="risk-percent" type="number" min="0.01" max="100" step="0.1" value="1" required></label>
+              <label>Precio de entrada (USD)<input id="entry-price" type="number" min="0.01" step="0.01" placeholder="Ej. 80.00" required></label>
+              <button class="button button-primary span-two" type="submit">Calcular y previsualizar</button>
+            </form>
+            <div class="preview-result" id="preview-result"><p>Introduce capital, riesgo y precio de entrada para calcular acciones y pérdida máxima.</p></div>
+          </div>
+          <div class="panel safeguards-panel"><div class="panel-heading"><div><p class="eyebrow">PROTECCIÓN DE CUENTA</p><h3>Salvaguardas</h3></div><span class="soft-tag">ACTIVAS</span></div>
+            <ul class="safeguard-list"><li><span class="safeguard-icon">01</span><div><b>Posiciones simultáneas</b><small>Límite de una posición abierta</small></div><strong>1 MAX</strong></li><li><span class="safeguard-icon">02</span><div><b>Filtro de spread</b><small>Opening range · 09:30–09:31 ET</small></div><strong>≤ 0.08%</strong></li><li><span class="safeguard-icon">03</span><div><b>Kill-switch diario</b><small>Pérdida máxima de sesión</small></div><strong>−3.0%</strong></li><li><span class="safeguard-icon">04</span><div><b>Stops consecutivos</b><small>Bloqueo tras dos SL semanales</small></div><strong>2 SL</strong></li><li><span class="safeguard-icon">05</span><div><b>Día FOMC</b><small>Evaluar 14:05 ET · hard exit intacto</small></div><strong>14:05</strong></li></ul>
+          </div>
+        </div>
+        <div class="section-line"><h2>Parámetros por ticker</h2><span>stop y trailing sobre precio de entrada</span></div>
+        <div class="table-wrap"><table class="risk-table"><thead><tr><th>Activo</th><th>SL inicial</th><th>Breakeven</th><th>Activa trailing</th><th>SL al activar</th><th>Paso</th><th>Sube SL</th><th>Hard exit</th></tr></thead><tbody id="risk-table-body"></tbody></table></div>
+      </section>
+
+      <section class="view" id="view-connection">
+        <div class="page-heading"><div><p class="eyebrow">BROKER GATEWAY · PAPER-FIRST</p><h1>Conexión Alpaca</h1><p class="subhead">Las claves se leen desde `.env`; el servidor rechaza credenciales en modo live.</p></div><span class="mode-pill" id="connection-mode"><i></i> SIMULACIÓN</span></div>
+        <div class="connection-layout"><div class="panel connection-panel"><div class="panel-heading"><div><p class="eyebrow">ESTADO DEL ADAPTADOR</p><h3 id="connection-title">Comprobando conexión</h3></div><span class="connection-indicator" id="connection-indicator"></span></div><p id="connection-message" class="connection-message">Consultando API local…</p><div class="connection-facts"><div><span>ENTORNO</span><b id="connection-environment">Simulación</b></div><div><span>ÓRDENES LIVE</span><b>Bloqueadas</b></div><div><span>ENDPOINTS</span><b>4 disponibles</b></div></div><div class="connection-note">El preview no envía órdenes. Para Paper Trading configura credenciales de paper en `.env`; el envío exige confirmación explícita desde el simulador.</div></div>
+          <div class="panel endpoint-panel"><div class="panel-heading"><div><p class="eyebrow">API LOCAL</p><h3>Rutas disponibles</h3></div></div><ul class="endpoint-list"><li><code>GET</code><span>/api/status</span><small>estado y horarios</small></li><li><code>GET</code><span>/api/config</span><small>reglas editables</small></li><li><code>POST</code><span>/api/calculate</span><small>puntuación total</small></li><li><code>POST</code><span>/api/order/preview</span><small>riesgo y límite</small></li><li><code>POST</code><span>/api/order/submit</span><small>Paper · confirmado</small></li><li><code>POST</code><span>/api/positions/close-all</span><small>Paper · confirmado</small></li></ul></div>
+        </div>
+        <div class="panel close-panel"><div><p class="eyebrow">ACCIÓN DE EMERGENCIA</p><h3>Cerrar posiciones Paper</h3><p>Envía una orden de cierre de todas las posiciones de la cuenta Paper conectada. Requiere confirmación.</p></div><button id="close-all-button" class="button button-danger">Cerrar todas las posiciones</button></div>
+      </section>
+    </main>
+    <footer class="app-footer"><span>MACRO/DESK <b>LOCAL</b></span><span>Herramienta de análisis y simulación · no constituye asesoramiento financiero</span><span id="api-status">API local: conectando</span></footer>
+  </div>
+  <dialog id="confirm-dialog" class="confirm-dialog"><form method="dialog"><button class="dialog-close" aria-label="Cerrar">×</button><p class="eyebrow" id="dialog-eyebrow">CONFIRMACIÓN</p><h2 id="dialog-title">Confirmar acción</h2><p id="dialog-copy"></p><div class="dialog-actions"><button class="button button-quiet" value="cancel">Cancelar</button><button class="button button-danger" id="dialog-confirm" value="confirm">Confirmar</button></div></form></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
