@@ -25,6 +25,23 @@ function formatNumber(value, digits = 2) {
   return new Intl.NumberFormat('es-ES', { maximumFractionDigits: digits }).format(value);
 }
 
+function pairedMadridTime(etTime) {
+  const [hours, minutes, seconds] = etTime.split(':').map(Number);
+  const target = etTarget(new Date(), hours, minutes, seconds);
+  const madrid = new Intl.DateTimeFormat('es-ES', {
+    timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).format(target);
+  return `${etTime} ET / ${madrid} Madrid`;
+}
+
+function updateExecutionTimes() {
+  if (!state.config) return;
+  const schedule = state.config.execution;
+  $('#phase1-clock').textContent = pairedMadridTime(schedule.premarket_entry_time_et);
+  $('#phase2-clock').textContent = pairedMadridTime(schedule.orb_confirm_time_et);
+  $('#execution-times').textContent = `APERTURA ${pairedMadridTime(schedule.regular_open_et)} · CIERRE ${pairedMadridTime(schedule.hard_exit_et)}`;
+}
+
 function setView(name) {
   $$('.view').forEach((view) => view.classList.toggle('active', view.id === `view-${name}`));
   $$('.nav-link').forEach((button) => button.classList.toggle('active', button.dataset.view === name));
@@ -106,8 +123,99 @@ async function calculate() {
   $('#recommendation').classList.toggle('no-trade', !selected);
   renderAssets(result.assets);
   renderMicrostructure(result.assets);
+  updateExecutionLabel();
   setView('overview');
   showToast(selected ? `Selección del día: ${selected}` : 'Sin entrada: permanecer en liquidez.');
+}
+
+function updateExecutionLabel(active = null) {
+  if (active) {
+    $('#execution-mode-label').textContent = active.mode_label;
+    return;
+  }
+  const ticker = state.latest?.recommended;
+  if (!ticker) {
+    $('#execution-mode-label').textContent = 'LIQUIDEZ';
+    return;
+  }
+  const score = state.latest.assets[ticker].score_total;
+  $('#execution-mode-label').textContent = score >= 80
+    ? 'MODO ESTRELLA 50%+50% (08:32 ET → 09:45 ET)'
+    : 'MODO ORB (100% a las 09:45 ET)';
+}
+
+function renderExecution(snapshot) {
+  const active = snapshot.active;
+  updateExecutionLabel(active);
+  $('#execution-stage').textContent = active?.stage || snapshot.stage || 'SIN SESIÓN';
+  const stop = $('#stop-state');
+  stop.textContent = snapshot.stop_status;
+  stop.classList.toggle('virtual', snapshot.stop_status.startsWith('VIRTUAL'));
+  stop.classList.toggle('native', snapshot.stop_status.startsWith('NATIVO'));
+  stop.classList.toggle('idle', snapshot.stop_status === 'SIN POSICIÓN');
+  const phase1 = active?.phase1 || {};
+  const phase2 = active?.phase2 || {};
+  $('#execution-spread').textContent = phase1.spread_pct == null ? '--' : `${formatNumber(phase1.spread_pct, 4)}%`;
+  $('#execution-or-high').textContent = phase2.or_high == null ? '--' : `$${formatNumber(phase2.or_high)}`;
+  $('#execution-vwap').textContent = phase2.vwap == null ? '--' : `$${formatNumber(phase2.vwap)}`;
+  $('#execution-price').textContent = phase2.price == null ? '--' : `$${formatNumber(phase2.price)}`;
+  $('#phase1-status').textContent = phase1.status || 'PRE-MERCADO';
+  $('#phase2-status').textContent = phase2.status || 'ORB + VWAP';
+  $('#phase1-step').classList.toggle('complete', ['FILLED', 'ORDER_SENT', 'SKIPPED_SPREAD'].includes(phase1.status));
+  $('#phase2-step').classList.toggle('complete', ['CONFIRMED', 'NO_CONFIRMATION', 'ORDER_SENT'].includes(phase2.status));
+  if (active?.last_error) $('#execution-stage').title = active.last_error;
+}
+
+function executionSeed() {
+  const ticker = state.latest?.recommended;
+  if (!ticker) throw new Error('Calcula primero un activo operable con score y sin veto.');
+  const result = state.latest.assets[ticker];
+  const fx = Number($('#eur-per-usd').value);
+  if (!Number.isFinite(fx) || fx <= 0) throw new Error('Introduce el cambio EUR por USD para registrar métricas en ambas monedas.');
+  return {
+    ticker,
+    score_total: result.score_total,
+    veto: result.state === 'En Veto',
+    indicators: state.indicators,
+    capital_usd: Number($('#execution-capital').value),
+    eur_per_usd: fx,
+  };
+}
+
+async function startExecution(mode, confirmed = false) {
+  const response = await api('/api/execution/start', {
+    method: 'POST',
+    body: JSON.stringify({ ...executionSeed(), mode, confirmed }),
+  });
+  if (!response.started) {
+    showToast(response.reason || 'Sin entrada: LIQUIDEZ.');
+  } else {
+    showToast(mode === 'paper' ? 'Ejecución Paper armada según horario ET.' : 'Simulación iniciada; no se enviarán órdenes.');
+  }
+  renderExecution(response);
+}
+
+async function loadExecution() {
+  try {
+    const snapshot = await api('/api/execution');
+    renderExecution(snapshot);
+  } catch (error) {
+    $('#execution-stage').textContent = 'API NO DISPONIBLE';
+  }
+}
+
+async function loadTracker() {
+  try {
+    const tracker = await api('/api/tracker');
+    const metrics = tracker.metrics;
+    $('#tracker-count').textContent = metrics.paper_closed_trades;
+    $('#tracker-win-rate').textContent = `${formatNumber(metrics.win_rate_pct)}%`;
+    $('#tracker-net-usd').textContent = `$${formatNumber(metrics.net_usd)}`;
+    $('#tracker-net-eur').textContent = metrics.net_eur == null ? '--' : `€${formatNumber(metrics.net_eur)}`;
+    $('#tracker-table-body').innerHTML = tracker.trades.length ? tracker.trades.map((trade) => `<tr><td>${new Date(trade.date_et).toLocaleString('es-ES', { timeZone: 'America/New_York' })}</td><td>${trade.ticker}</td><td>${trade.score_total}</td><td>${trade.mode}</td><td>${trade.execution}</td><td>${formatNumber(trade.result_pct)}%</td><td>${trade.result_usd == null ? '--' : `$${formatNumber(trade.result_usd)}`}</td><td>${trade.result_eur == null ? '--' : `€${formatNumber(trade.result_eur)}`}</td></tr>`).join('') : '<tr><td colspan="8">Aún no hay operaciones cerradas.</td></tr>';
+  } catch (error) {
+    showToast(error.message, true);
+  }
 }
 
 function renderCountryOptions() {
@@ -159,8 +267,7 @@ function renderRiskTable() {
 function renderPreview(preview) {
   const host = $('#preview-result');
   host.classList.add('ready');
-  host.innerHTML = `<div class="preview-grid"><div class="preview-metric"><span>ACCIONES</span><b>${preview.shares}</b></div><div class="preview-metric"><span>PRECIO LÍMITE</span><b>$${formatNumber(preview.limit_price)}</b></div><div class="preview-metric"><span>PÉRDIDA MÁX.</span><b>$${formatNumber(preview.estimated_max_loss_usd)}</b></div><div class="preview-metric"><span>PRESUPUESTO RIESGO</span><b>$${formatNumber(preview.risk_budget_usd)}</b></div><div class="preview-metric"><span>VALOR POSICIÓN</span><b>$${formatNumber(preview.position_value_usd)}</b></div><div class="preview-metric"><span>MODO</span><b>${preview.mode}</b></div></div><div class="preview-actions"><small>Preview sin envío · riesgo basado en SL inicial de ${preview.stop_loss_pct}%</small>${preview.paper_ready ? '<button class="button button-primary" id="submit-paper">Confirmar orden Paper</button>' : '<button class="button button-quiet" disabled title="Configura credenciales Paper en .env">Paper no conectado</button>'}</div>`;
-  $('#submit-paper')?.addEventListener('click', () => confirmOrder(preview));
+  host.innerHTML = `<div class="preview-grid"><div class="preview-metric"><span>ACCIONES</span><b>${preview.shares}</b></div><div class="preview-metric"><span>PRECIO LÍMITE</span><b>$${formatNumber(preview.limit_price)}</b></div><div class="preview-metric"><span>PÉRDIDA MÁX.</span><b>$${formatNumber(preview.estimated_max_loss_usd)}</b></div><div class="preview-metric"><span>PRESUPUESTO RIESGO</span><b>$${formatNumber(preview.risk_budget_usd)}</b></div><div class="preview-metric"><span>VALOR POSICIÓN</span><b>$${formatNumber(preview.position_value_usd)}</b></div><div class="preview-metric"><span>MODO</span><b>${preview.mode}</b></div></div><div class="preview-actions"><small>Preview sin envío · stop inicial ${preview.stop_loss_pct}% · las entradas se activan desde el motor escalonado.</small></div>`;
 }
 
 function orderValues() {
@@ -182,18 +289,6 @@ function showConfirm({ title, copy, confirmLabel, action, danger = false }) {
   $('#confirm-dialog').showModal();
 }
 
-function confirmOrder(preview) {
-  showConfirm({
-    title: `Enviar compra Paper de ${preview.ticker}`,
-    copy: `Se enviará una orden límite Paper de ${preview.shares} acciones a $${formatNumber(preview.limit_price)}. Pérdida máxima estimada: $${formatNumber(preview.estimated_max_loss_usd)}.`,
-    confirmLabel: 'Enviar orden Paper',
-    action: async () => {
-      const response = await api('/api/order/submit', { method: 'POST', body: JSON.stringify({ ...orderValues(), confirmed: true }) });
-      showToast(`Orden Paper enviada: ${response.order.id}`);
-    },
-  });
-}
-
 function renderClock() {
   const now = new Date();
   const format = (timezone, options) => new Intl.DateTimeFormat('es-ES', { timeZone: timezone, ...options }).format(now);
@@ -202,6 +297,7 @@ function renderClock() {
   $('#clock-madrid').textContent = format('Europe/Madrid', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
   $('#date-madrid').textContent = format('Europe/Madrid', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
   updateCountdown(now);
+  updateExecutionTimes();
 }
 
 function etTarget(now, hour, minute, second) {
@@ -308,6 +404,52 @@ function attachEvents() {
       showToast(`Cierre enviado. Posiciones: ${response.closed_positions.length}`);
     },
   }));
+  $('#simulation-start').addEventListener('click', async () => {
+    try { await startExecution('simulation'); } catch (error) { showToast(error.message, true); }
+  });
+  $('#paper-start').addEventListener('click', () => {
+    try {
+      const seed = executionSeed();
+      showConfirm({
+        title: `Activar Paper ${seed.ticker}`,
+        copy: `Se arma la estrategia ${seed.score_total >= 80 ? '50% premarket + 50% ORB' : 'ORB 100%'} para ${seed.ticker}, con capital máximo de $${formatNumber(seed.capital_usd)}. Solo cuenta Paper; las órdenes se ejecutarán según el horario ET.`,
+        confirmLabel: 'Armar ejecución Paper',
+        action: async () => startExecution('paper', true),
+      });
+    } catch (error) { showToast(error.message, true); }
+  });
+  $('#simulate-phase1').addEventListener('click', async () => {
+    try {
+      const response = await api('/api/execution/simulate/phase1', { method: 'POST', body: JSON.stringify({ bid: Number($('#sim-bid').value), ask: Number($('#sim-ask').value), entry_price: Number($('#sim-ask').value) }) });
+      renderExecution(response);
+    } catch (error) { showToast(error.message, true); }
+  });
+  ['sim-bid', 'sim-ask'].forEach((id) => $(`#${id}`).addEventListener('input', () => {
+    const bid = Number($('#sim-bid').value);
+    const ask = Number($('#sim-ask').value);
+    $('#execution-spread').textContent = bid > 0 && ask >= bid ? `${formatNumber((ask - bid) / ask * 100, 4)}%` : '--';
+  }));
+  $('#simulate-phase2').addEventListener('click', async () => {
+    try {
+      const response = await api('/api/execution/simulate/phase2', { method: 'POST', body: JSON.stringify({ price: Number($('#sim-price').value), or_high: Number($('#sim-or-high').value), vwap: Number($('#sim-vwap').value) }) });
+      renderExecution(response);
+    } catch (error) { showToast(error.message, true); }
+  });
+  $('#simulation-close').addEventListener('click', async () => {
+    try {
+      const response = await api('/api/execution/simulate/close', { method: 'POST', body: JSON.stringify({ result_pct: Number($('#sim-result-pct').value), eur_per_usd: Number($('#eur-per-usd').value) }) });
+      renderExecution(response);
+      await loadTracker();
+      showToast('Cierre simulado registrado en el tracker.');
+    } catch (error) { showToast(error.message, true); }
+  });
+  $('#simulation-cancel').addEventListener('click', async () => {
+    try {
+      const response = await api('/api/execution/simulate/cancel', { method: 'POST' });
+      renderExecution(response);
+      showToast('Simulación cancelada sin posición.');
+    } catch (error) { showToast(error.message, true); }
+  });
 }
 
 async function init() {
@@ -322,7 +464,11 @@ async function init() {
     renderClock();
     setInterval(renderClock, 1000);
     await loadStatus();
+    await loadExecution();
+    await loadTracker();
     setInterval(loadStatus, 30000);
+    setInterval(loadExecution, 1000);
+    setInterval(loadTracker, 15000);
   } catch (error) {
     showToast(`No se pudo iniciar el dashboard: ${error.message}`, true);
   }

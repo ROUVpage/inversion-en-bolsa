@@ -25,6 +25,20 @@
     "live_orders_enabled": false,
     "require_order_confirmation": true
   },
+  "execution": {
+    "score_min_orb": 60,
+    "score_min_premarket": 80,
+    "max_spread_pct": 0.08,
+    "premarket_allocation": 0.5,
+    "orb_allocation": 0.5,
+    "premarket_entry_time_et": "08:32:00",
+    "regular_open_et": "09:30:00",
+    "orb_end_et": "09:45:00",
+    "orb_confirm_time_et": "09:45:01",
+    "hard_exit_et": "15:52:00",
+    "virtual_stop_poll_seconds": 1,
+    "premarket_exit_limit_offset_pct": 0.1
+  },
   "inputs": [
     {"key":"cpi_pce_surprise_pp","label":"CPI / Core PCE MoM","unit":"puntos porcentuales","type":"pair","actual_key":"cpi_pce_actual_pp","consensus_key":"cpi_pce_consensus_pp","step":"0.01","group":"EE. UU."},
     {"key":"nfp_surprise_k","label":"NFP: cambio de empleo","unit":"miles de empleos","type":"pair","actual_key":"nfp_actual_k","consensus_key":"nfp_consensus_k","step":"1","group":"EE. UU."},
@@ -76,7 +90,7 @@
   },
   "assets": {
     "QLD": {
-      "name":"ProShares Ultra QQQ - Nasdaq-100 2x Long","priority":1,"expected_return":"+3.0% a +8.0%","max_loss_pct":3.0,"initial_stop_pct":-3.0,"breakeven_trigger_pct":4.0,"trailing_start_pct":5.0,"trailing_initial_stop_pct":3.5,"trailing_step_trigger_pct":1.0,"trailing_step_raise_pct":1.0,"limit_buffer_pct":0.05,
+      "name":"ProShares Ultra QQQ - Nasdaq-100 2x Long","priority":1,"expected_return":"+3.0% a +8.0%","max_loss_pct":3.0,"initial_stop_pct":-3.0,"sl_regular":-3.0,"sl_premarket":-3.0,"breakeven_trigger_pct":4.0,"trailing_start_pct":5.0,"trailing_initial_stop_pct":3.5,"trailing_step_trigger_pct":1.0,"trailing_step_raise_pct":1.0,"limit_buffer_pct":0.05,
       "score_rules":[
         {"block":"us","field":"cpi_pce_surprise_pp","points":40,"condition":{"op":"lte","value":-0.1},"label":"CPI/Core PCE por debajo del consenso"},
         {"block":"us","field":"nfp_surprise_k","points":35,"condition":{"op":"all","conditions":[{"op":"between","min":-60,"max":-15},{"field":"nfp_actual_k","op":"gt","value":50},{"field":"unemployment_change_pp","op":"gte","value":0.1},{"field":"unemployment_change_pp","op":"lt","value":0.2}]},"label":"NFP sorpresa entre -60k y -15k, real > +50k y paro sube entre +0.1 y menos de +0.2 pp"},
@@ -104,7 +118,7 @@
       "microstructure":[{"field":"qld_change_pct","op":"gt","value":0.15,"label":"QLD/QQQ > +0.15% vs. cierre previo"},{"field":"us10y_micro_bps","op":"lte","value":2,"label":"US10Y no sube más de 2 pb desde 08:25 ET"},{"field":"wti_change_pct","op":"lt","value":1.8,"label":"WTI < +1.8% intradía"}]
     },
     "USO": {
-      "name":"United States Oil Fund - WTI 1x Long","priority":2,"expected_return":"+2.0% a +6.0%","max_loss_pct":1.6,"initial_stop_pct":-1.6,"breakeven_trigger_pct":2.0,"trailing_start_pct":3.0,"trailing_initial_stop_pct":2.0,"trailing_step_trigger_pct":1.5,"trailing_step_raise_pct":1.0,"limit_buffer_pct":0.05,
+      "name":"United States Oil Fund - WTI 1x Long","priority":2,"expected_return":"+2.0% a +6.0%","max_loss_pct":1.6,"initial_stop_pct":-1.6,"sl_regular":-1.6,"sl_premarket":-1.8,"breakeven_trigger_pct":2.0,"trailing_start_pct":3.0,"trailing_initial_stop_pct":2.0,"trailing_step_trigger_pct":1.5,"trailing_step_raise_pct":1.0,"limit_buffer_pct":0.05,
       "score_rules":[
         {"block":"us","field":"crude_inventory_surprise_m","points":45,"condition":{"op":"lte","value":-3},"label":"Inventarios EIA caen al menos 3.0M barriles vs. consenso"},
         {"block":"us","field":"opec_cut_k_bpd","points":40,"condition":{"op":"gte","value":500},"label":"Recorte OPEP >= 500k bpd"},
@@ -127,7 +141,7 @@
       "microstructure":[{"field":"uso_above_vwap","op":"truthy","label":"WTI por encima de VWAP intradía"},{"field":"uso_spread_pct","op":"lte","value":0.03,"label":"Spread USO <= 0.03%"}]
     },
     "KRE": {
-      "name":"SPDR S&P Regional Banking ETF - bancos regionales 1x Long","priority":3,"expected_return":"+2.5% a +6.0%","max_loss_pct":2.5,"initial_stop_pct":-2.5,"breakeven_trigger_pct":2.8,"trailing_start_pct":3.5,"trailing_initial_stop_pct":2.2,"trailing_step_trigger_pct":1.2,"trailing_step_raise_pct":1.0,"limit_buffer_pct":0.05,
+      "name":"SPDR S&P Regional Banking ETF - bancos regionales 1x Long","priority":3,"expected_return":"+2.5% a +6.0%","max_loss_pct":2.5,"initial_stop_pct":-2.5,"sl_regular":-2.5,"sl_premarket":-2.5,"breakeven_trigger_pct":2.8,"trailing_start_pct":3.5,"trailing_initial_stop_pct":2.2,"trailing_step_trigger_pct":1.2,"trailing_step_raise_pct":1.0,"limit_buffer_pct":0.05,
       "score_rules":[
         {"block":"us","field":"nfp_actual_k","points":45,"condition":{"op":"all","conditions":[{"op":"gte","value":50},{"op":"any","conditions":[{"field":"retail_surprise_pct","op":"gte","value":0.4},{"field":"gdp_surprise_pct","op":"gte","value":0.4}]}]},"label":"NFP real >= +50k y Retail Sales o PIB sorpresa >= +0.4%"},
         {"block":"us","field":"cpi_pce_surprise_pp","points":35,"condition":{"op":"gte","value":0.1},"label":"CPI/PCE sorpresa >= +0.1 pp"},
@@ -147,7 +161,7 @@
       "microstructure":[{"field":"kre_change_pct","op":"gt","value":0.2,"label":"KRE > +0.20% vs. cierre previo"},{"field":"us10y_change_bps","op":"between","min":2,"max":10,"label":"US10Y sube entre +2 y +10 pb"},{"field":"us10y_change_bps","op":"gt","value":15,"kind":"veto","label":"US10Y sube más de 15 pb: veto"}]
     },
     "TLT": {
-      "name":"iShares 20+ Year Treasury Bond ETF - Treasury 1x Long","priority":4,"expected_return":"+1.5% a +3.5%","max_loss_pct":1.5,"initial_stop_pct":-1.5,"breakeven_trigger_pct":1.5,"trailing_start_pct":2.2,"trailing_initial_stop_pct":1.2,"trailing_step_trigger_pct":0.8,"trailing_step_raise_pct":0.5,"limit_buffer_pct":0.03,
+      "name":"iShares 20+ Year Treasury Bond ETF - Treasury 1x Long","priority":4,"expected_return":"+1.5% a +3.5%","max_loss_pct":1.5,"initial_stop_pct":-1.5,"sl_regular":-1.5,"sl_premarket":-1.5,"breakeven_trigger_pct":1.5,"trailing_start_pct":2.2,"trailing_initial_stop_pct":1.2,"trailing_step_trigger_pct":0.8,"trailing_step_raise_pct":0.5,"limit_buffer_pct":0.03,
       "score_rules":[
         {"block":"us","field":"cpi_pce_surprise_pp","points":40,"condition":{"op":"lte","value":-0.1},"label":"Inflación/salarios por debajo del consenso"},
         {"block":"us","field":"nfp_surprise_k","points":35,"condition":{"op":"lt","value":-15},"label":"NFP sorpresa < -15k"},

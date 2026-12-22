@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import os
+import uuid
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
@@ -14,7 +17,9 @@ class AlpacaGateway:
         self.api_key = os.getenv("ALPACA_API_KEY", "").strip()
         self.secret_key = os.getenv("ALPACA_SECRET_KEY", "").strip()
         self.is_paper = os.getenv("ALPACA_PAPER", "true").strip().lower() == "true"
+        self.data_feed = os.getenv("ALPACA_DATA_FEED", "iex").strip().lower()
         self._client: Any | None = None
+        self._data_client: Any | None = None
 
     def status(self) -> dict[str, Any]:
         configured = bool(self.api_key and self.secret_key)
@@ -23,13 +28,14 @@ class AlpacaGateway:
             "configured": configured,
             "paper": self.is_paper,
             "connected": False,
+            "data_feed": self.data_feed,
             "message": "Credenciales Paper detectadas" if configured and self.is_paper else (
                 "Faltan credenciales en .env" if not configured else "Modo live detectado; las órdenes están bloqueadas"
             ),
         }
 
     def _trading_client(self) -> Any:
-        if not self.is_paper:
+        if not self.is_paper or not self.config["safety"]["paper_trading_default"]:
             raise RuntimeError("Este dashboard solo permite ejecución Paper. Define ALPACA_PAPER=true.")
         if not self.api_key or not self.secret_key:
             raise RuntimeError("Configura ALPACA_API_KEY y ALPACA_SECRET_KEY en .env para usar Paper Trading.")
@@ -41,31 +47,214 @@ class AlpacaGateway:
             self._client = TradingClient(self.api_key, self.secret_key, paper=True)
         return self._client
 
-    def submit_limit_buy(self, ticker: str, quantity: int, limit_price: float) -> dict[str, Any]:
-        if not self.config["safety"]["paper_trading_default"]:
-            raise RuntimeError("El modo de trading Paper está desactivado en la configuración.")
+    def _market_data_client(self) -> Any:
+        if not self.api_key or not self.secret_key:
+            raise RuntimeError("Configura ALPACA_API_KEY y ALPACA_SECRET_KEY para consultar mercado.")
+        if self._data_client is None:
+            try:
+                from alpaca.data.historical import StockHistoricalDataClient
+            except ImportError as error:
+                raise RuntimeError("alpaca-py no está instalado en este entorno.") from error
+            self._data_client = StockHistoricalDataClient(self.api_key, self.secret_key)
+        return self._data_client
+
+    def _data_feed_value(self) -> Any:
+        from alpaca.data.enums import DataFeed
+
+        return DataFeed.SIP if self.data_feed == "sip" else DataFeed.IEX
+
+    def latest_quote(self, ticker: str) -> dict[str, float]:
+        from alpaca.data.requests import StockLatestQuoteRequest
+
+        response = self._market_data_client().get_stock_latest_quote(
+            StockLatestQuoteRequest(symbol_or_symbols=ticker, feed=self._data_feed_value())
+        )
+        quote = response[ticker]
+        return {"bid": float(quote.bid_price), "ask": float(quote.ask_price)}
+
+    def latest_trade_price(self, ticker: str) -> float:
+        from alpaca.data.requests import StockLatestTradeRequest
+
+        response = self._market_data_client().get_stock_latest_trade(
+            StockLatestTradeRequest(symbol_or_symbols=ticker, feed=self._data_feed_value())
+        )
+        return float(response[ticker].price)
+
+    def opening_range_bars(self, ticker: str, trading_day: date) -> list[dict[str, float]]:
+        from alpaca.data.requests import StockBarsRequest
+        from alpaca.data.timeframe import TimeFrame
+
+        market_tz = ZoneInfo("America/New_York")
+        start = datetime.combine(trading_day, datetime.min.time(), market_tz).replace(hour=9, minute=30)
+        end = datetime.combine(trading_day, datetime.min.time(), market_tz).replace(hour=9, minute=45)
+        response = self._market_data_client().get_stock_bars(
+            StockBarsRequest(
+                symbol_or_symbols=ticker,
+                start=start,
+                end=end,
+                timeframe=TimeFrame.Minute,
+                feed=self._data_feed_value(),
+            )
+        )
+        bars = response.data.get(ticker, [])
+        return [
+            {"high": float(bar.high), "vwap": float(bar.vw), "volume": float(bar.volume)}
+            for bar in bars
+            if start <= bar.timestamp.astimezone(market_tz) < end
+        ]
+
+    def is_trading_day(self, trading_day: date) -> bool:
+        from alpaca.trading.requests import GetCalendarRequest
+
+        calendar = self._trading_client().get_calendar(
+            GetCalendarRequest(start=trading_day, end=trading_day)
+        )
+        return any(session.date == trading_day for session in calendar)
+
+    def _order_summary(self, order: Any) -> dict[str, Any]:
+        summary = {
+            "id": str(order.id),
+            "client_order_id": order.client_order_id,
+            "status": str(order.status),
+            "group_role": str(getattr(order, "group_role", "") or "").lower().split(".")[-1],
+            "symbol": order.symbol,
+            "qty": str(order.qty or "0"),
+            "filled_qty": str(order.filled_qty or "0"),
+            "filled_avg_price": str(order.filled_avg_price or "0"),
+            "limit_price": str(order.limit_price or ""),
+            "stop_price": str(order.stop_price or ""),
+        }
+        summary["legs"] = [self._order_summary(leg) for leg in (getattr(order, "legs", None) or [])]
+        return summary
+
+    def get_order(self, order_id: str | None = None, client_order_id: str | None = None) -> dict[str, Any]:
         client = self._trading_client()
-        try:
-            from alpaca.trading.enums import OrderSide, TimeInForce
-            from alpaca.trading.requests import LimitOrderRequest
-        except ImportError as error:
-            raise RuntimeError("alpaca-py no está instalado en este entorno.") from error
-        order = client.submit_order(
+        if client_order_id:
+            order = client.get_order_by_client_id(client_order_id)
+        else:
+            from alpaca.trading.requests import GetOrderByIdRequest
+
+            order = client.get_order_by_id(order_id, GetOrderByIdRequest(nested=True))
+        return self._order_summary(order)
+
+    def submit_limit_buy(
+        self,
+        ticker: str,
+        quantity: int,
+        limit_price: float,
+        client_order_id: str | None = None,
+        extended_hours: bool = False,
+        native_stop_price: float | None = None,
+    ) -> dict[str, Any]:
+        from alpaca.trading.enums import OrderClass, OrderSide, OrderType, TimeInForce
+        from alpaca.trading.requests import LimitOrderRequest, StopLossRequest
+
+        order_class = OrderClass.OTO if native_stop_price is not None else None
+        order = self._trading_client().submit_order(
             order_data=LimitOrderRequest(
                 symbol=ticker,
                 qty=quantity,
                 side=OrderSide.BUY,
+                type=OrderType.LIMIT,
                 time_in_force=TimeInForce.DAY,
                 limit_price=limit_price,
+                extended_hours=extended_hours,
+                client_order_id=client_order_id or uuid.uuid4().hex,
+                order_class=order_class,
+                stop_loss=StopLossRequest(stop_price=native_stop_price) if native_stop_price is not None else None,
             )
         )
-        return {
-            "id": str(order.id),
-            "status": str(order.status),
-            "symbol": order.symbol,
-            "qty": str(order.qty),
-            "limit_price": str(order.limit_price),
-        }
+        return self._order_summary(order)
+
+    def submit_limit_sell(
+        self,
+        ticker: str,
+        quantity: int,
+        limit_price: float,
+        client_order_id: str,
+        extended_hours: bool = False,
+    ) -> dict[str, Any]:
+        from alpaca.trading.enums import OrderSide, OrderType, TimeInForce
+        from alpaca.trading.requests import LimitOrderRequest
+
+        order = self._trading_client().submit_order(
+            order_data=LimitOrderRequest(
+                symbol=ticker,
+                qty=quantity,
+                side=OrderSide.SELL,
+                type=OrderType.LIMIT,
+                time_in_force=TimeInForce.DAY,
+                limit_price=limit_price,
+                extended_hours=extended_hours,
+                client_order_id=client_order_id,
+            )
+        )
+        return self._order_summary(order)
+
+    def submit_market_sell(self, ticker: str, quantity: int, client_order_id: str) -> dict[str, Any]:
+        from alpaca.trading.enums import OrderSide, OrderType, TimeInForce
+        from alpaca.trading.requests import MarketOrderRequest
+
+        order = self._trading_client().submit_order(
+            order_data=MarketOrderRequest(
+                symbol=ticker,
+                qty=quantity,
+                side=OrderSide.SELL,
+                type=OrderType.MARKET,
+                time_in_force=TimeInForce.DAY,
+                client_order_id=client_order_id,
+            )
+        )
+        return self._order_summary(order)
+
+    def submit_native_stop(
+        self, ticker: str, quantity: int, stop_price: float, client_order_id: str
+    ) -> dict[str, Any]:
+        from alpaca.trading.enums import OrderSide, OrderType, TimeInForce
+        from alpaca.trading.requests import StopOrderRequest
+
+        order = self._trading_client().submit_order(
+            order_data=StopOrderRequest(
+                symbol=ticker,
+                qty=quantity,
+                side=OrderSide.SELL,
+                type=OrderType.STOP,
+                time_in_force=TimeInForce.DAY,
+                stop_price=stop_price,
+                client_order_id=client_order_id,
+            )
+        )
+        return self._order_summary(order)
+
+    def replace_native_stop(self, order_id: str, quantity: int, stop_price: float) -> dict[str, Any]:
+        from alpaca.trading.requests import ReplaceOrderRequest
+
+        order = self._trading_client().replace_order_by_id(
+            order_id,
+            ReplaceOrderRequest(qty=quantity, stop_price=stop_price),
+        )
+        return self._order_summary(order)
+
+    def cancel_order(self, order_id: str) -> None:
+        self._trading_client().cancel_order_by_id(order_id)
+
+    def get_position(self, ticker: str) -> dict[str, float] | None:
+        positions = self._trading_client().get_all_positions()
+        for position in positions:
+            if position.symbol == ticker:
+                return {
+                    "qty": float(position.qty),
+                    "avg_entry_price": float(position.avg_entry_price),
+                    "market_value": float(position.market_value),
+                    "unrealized_pl": float(position.unrealized_pl),
+                }
+        return None
+
+    def has_open_positions(self) -> bool:
+        return bool(self._trading_client().get_all_positions())
+
+    def account_equity(self) -> float:
+        return float(self._trading_client().get_account().equity)
 
     def close_all_positions(self) -> dict[str, Any]:
         if not self.config["safety"]["paper_trading_default"]:

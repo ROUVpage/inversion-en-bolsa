@@ -1,8 +1,32 @@
+import os
 import unittest
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-from app.main import CalculateRequest, OrderRequest, PreviewRequest, calculate, calculate_asset, order_submit, _preview
+from alpaca.trading.enums import OrderClass, OrderType, TimeInForce
+
+from app.alpaca_client import AlpacaGateway
+from app.main import (
+    CalculateRequest,
+    CONFIG,
+    ExecutionManager,
+    ExecutionStartRequest,
+    FinishSimulationRequest,
+    OrderRequest,
+    PreviewRequest,
+    SimulatePhaseOneRequest,
+    SimulatePhaseTwoRequest,
+    calculate,
+    calculate_asset,
+    order_submit,
+    _preview,
+)
 
 
 class DecisionEngineTests(unittest.TestCase):
@@ -57,6 +81,178 @@ class DecisionEngineTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as rejected:
             order_submit(OrderRequest(**request.model_dump()))
         self.assertEqual(rejected.exception.status_code, 400)
+        with self.assertRaises(HTTPException) as blocked:
+            order_submit(OrderRequest(**request.model_dump(), confirmed=True))
+        self.assertEqual(blocked.exception.status_code, 409)
+
+    def test_star_simulation_spread_orb_and_usd_eur_tracker(self):
+        class NoBrokerCalls:
+            def __getattr__(self, _name):
+                raise AssertionError("La simulación no debe llamar a Alpaca")
+
+        with TemporaryDirectory() as temporary, patch("app.main.GATEWAY", NoBrokerCalls()):
+            manager = ExecutionManager(Path(temporary) / "state.json", Path(temporary) / "trades.json")
+            started = manager.start(ExecutionStartRequest(
+                ticker="QLD", score_total=80, capital_usd=10000, eur_per_usd=0.92, mode="simulation"
+            ))
+            self.assertTrue(started["started"])
+            self.assertEqual(started["active"]["strategy"], "STAR")
+
+            first = manager.simulate_phase1(SimulatePhaseOneRequest(bid=100, ask=100.08, entry_price=100.08))
+            self.assertEqual(first["active"]["phase1"]["status"], "FILLED")
+            self.assertLessEqual(first["active"]["phase1"]["spread_pct"], 0.08)
+
+            second = manager.simulate_phase2(SimulatePhaseTwoRequest(price=101, or_high=100.5, vwap=100.7))
+            self.assertEqual(second["active"]["phase2"]["status"], "CONFIRMED")
+            self.assertEqual(second["active"]["phase2"]["allocation_pct"], 50)
+
+            closed = manager.finish_simulation(FinishSimulationRequest(result_pct=2, eur_per_usd=0.92))
+            self.assertEqual(closed["metrics"]["simulation_closed_trades"], 1)
+            self.assertEqual(closed["metrics"]["simulation_net_usd"], 200)
+            self.assertEqual(closed["metrics"]["paper_closed_trades"], 0)
+            self.assertEqual(closed["trades"][0]["result_eur"], 184)
+
+    def test_star_skips_wide_spread_and_orb_confirmation_is_strict(self):
+        with TemporaryDirectory() as temporary:
+            manager = ExecutionManager(Path(temporary) / "state.json", Path(temporary) / "trades.json")
+            manager.start(ExecutionStartRequest(
+                ticker="USO", score_total=80, capital_usd=5000, eur_per_usd=0.9, mode="simulation"
+            ))
+            first = manager.simulate_phase1(SimulatePhaseOneRequest(bid=100, ask=100.09))
+            self.assertEqual(first["active"]["phase1"]["status"], "SKIPPED_SPREAD")
+            second = manager.simulate_phase2(SimulatePhaseTwoRequest(price=100.5, or_high=100.5, vwap=99.5))
+            self.assertEqual(second["active"]["phase2"]["status"], "NO_CONFIRMATION")
+            self.assertEqual(second["active"]["phase2"]["allocation_pct"], 0)
+
+    def test_orb_mode_allocates_full_capital_only_after_breakout(self):
+        with TemporaryDirectory() as temporary:
+            manager = ExecutionManager(Path(temporary) / "state.json", Path(temporary) / "trades.json")
+            started = manager.start(ExecutionStartRequest(
+                ticker="KRE", score_total=60, capital_usd=7000, eur_per_usd=0.91, mode="simulation"
+            ))
+            self.assertEqual(started["active"]["strategy"], "ORB")
+            result = manager.simulate_phase2(SimulatePhaseTwoRequest(price=51, or_high=50.9, vwap=50.8))
+            self.assertEqual(result["active"]["phase2"]["status"], "CONFIRMED")
+            self.assertEqual(result["active"]["phase2"]["allocation_pct"], 100)
+
+    def test_score_below_threshold_or_veto_returns_liquidity(self):
+        with TemporaryDirectory() as temporary:
+            manager = ExecutionManager(Path(temporary) / "state.json", Path(temporary) / "trades.json")
+            below = manager.start(ExecutionStartRequest(
+                ticker="TLT", score_total=59, capital_usd=1000, eur_per_usd=0.9, mode="simulation"
+            ))
+            vetoed = manager.start(ExecutionStartRequest(
+                ticker="TLT", score_total=90, capital_usd=1000, eur_per_usd=0.9, mode="simulation", veto=True
+            ))
+            self.assertEqual(below["stage"], "LIQUIDEZ")
+            self.assertEqual(vetoed["stage"], "LIQUIDEZ")
+
+    def test_paper_start_recalculates_client_score_from_indicators(self):
+        class PaperGateway:
+            is_paper = True
+
+            def status(self):
+                return {"configured": True}
+
+            def has_open_positions(self):
+                return False
+
+        indicators = {
+            "cpi_pce_actual_pp": -0.1,
+            "cpi_pce_consensus_pp": 0,
+            "taiwan_exports_surprise_pct": 5,
+            "korea_chip_exports_yoy_pct": 10,
+            "qld_change_pct": 0.16,
+            "us10y_micro_bps": 2,
+            "wti_change_pct": 0,
+        }
+        fixed_time = datetime(2026, 12, 22, 8, 0, tzinfo=ZoneInfo("America/New_York"))
+        with TemporaryDirectory() as temporary, patch("app.main.GATEWAY", PaperGateway()), patch.object(
+            ExecutionManager, "_now_et", return_value=fixed_time
+        ):
+            manager = ExecutionManager(Path(temporary) / "state.json", Path(temporary) / "trades.json")
+            result = manager.start(ExecutionStartRequest(
+                ticker="QLD", score_total=99, capital_usd=10000, eur_per_usd=0.92,
+                indicators=indicators, mode="paper", confirmed=True,
+            ))
+            self.assertTrue(result["started"])
+            self.assertEqual(result["active"]["score_total"], 60)
+            self.assertEqual(result["active"]["strategy"], "ORB")
+
+    def test_alpaca_requests_use_valid_limit_market_and_oto_types(self):
+        class FakeTradingClient:
+            def __init__(self):
+                self.requests = []
+
+            def submit_order(self, order_data):
+                self.requests.append(order_data)
+                return SimpleNamespace(
+                    id=f"order-{len(self.requests)}",
+                    client_order_id=order_data.client_order_id,
+                    status="new",
+                    symbol=order_data.symbol,
+                    qty=order_data.qty,
+                    filled_qty="0",
+                    filled_avg_price=None,
+                    limit_price=getattr(order_data, "limit_price", None),
+                    stop_price=getattr(order_data, "stop_price", None),
+                    group_role=None,
+                    legs=[],
+                )
+
+        with patch.dict(os.environ, {"ALPACA_API_KEY": "paper-key", "ALPACA_SECRET_KEY": "paper-secret", "ALPACA_PAPER": "true"}):
+            gateway = AlpacaGateway(CONFIG)
+            fake_client = FakeTradingClient()
+            gateway._client = fake_client
+            gateway.submit_limit_buy("QLD", 5, 100, "phase-one", extended_hours=True)
+            premarket = fake_client.requests[-1]
+            self.assertEqual(premarket.type, OrderType.LIMIT)
+            self.assertEqual(premarket.time_in_force, TimeInForce.DAY)
+            self.assertTrue(premarket.extended_hours)
+            self.assertIsNone(premarket.notional)
+
+            gateway.submit_limit_buy("QLD", 5, 100, "orb-entry", native_stop_price=97)
+            orb = fake_client.requests[-1]
+            self.assertEqual(orb.type, OrderType.LIMIT)
+            self.assertEqual(orb.order_class, OrderClass.OTO)
+            self.assertEqual(orb.stop_loss.stop_price, 97)
+
+            gateway.submit_native_stop("QLD", 5, 97, "native-stop")
+            self.assertEqual(fake_client.requests[-1].type, OrderType.STOP)
+            gateway.submit_market_sell("QLD", 5, "hard-exit")
+            self.assertEqual(fake_client.requests[-1].type, OrderType.MARKET)
+
+    def test_paper_start_recalculates_client_score_from_indicators(self):
+        class PaperGateway:
+            is_paper = True
+
+            def status(self):
+                return {"configured": True}
+
+            def has_open_positions(self):
+                return False
+
+        indicators = {
+            "cpi_pce_actual_pp": -0.1,
+            "cpi_pce_consensus_pp": 0,
+            "taiwan_exports_surprise_pct": 5,
+            "korea_chip_exports_yoy_pct": 10,
+            "qld_change_pct": 0.16,
+            "us10y_micro_bps": 2,
+            "wti_change_pct": 0,
+        }
+        fixed_time = datetime(2026, 12, 22, 8, 0, tzinfo=ZoneInfo("America/New_York"))
+        with TemporaryDirectory() as temporary, patch("app.main.GATEWAY", PaperGateway()), patch.object(
+            ExecutionManager, "_now_et", return_value=fixed_time
+        ):
+            manager = ExecutionManager(Path(temporary) / "state.json", Path(temporary) / "trades.json")
+            result = manager.start(ExecutionStartRequest(
+                ticker="QLD", score_total=99, capital_usd=10000, eur_per_usd=0.92,
+                indicators=indicators, mode="paper", confirmed=True,
+            ))
+            self.assertTrue(result["started"])
+            self.assertEqual(result["active"]["score_total"], 60)
+            self.assertEqual(result["active"]["strategy"], "ORB")
 
 
 if __name__ == "__main__":
