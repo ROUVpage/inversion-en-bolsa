@@ -6,7 +6,9 @@ import math
 import os
 import threading
 import uuid
-from datetime import date, datetime, time
+import urllib.request
+import re
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -17,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.alpaca_client import AlpacaGateway
+from app.macro_daily_report import MacroDailyReport
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config_macro.json"
@@ -49,6 +52,11 @@ class CloseAllRequest(BaseModel):
     confirmed: bool = False
 
 
+class SimulatedDepositRequest(BaseModel):
+    amount_usd: float = Field(gt=0, le=10_000_000)
+    confirmed: bool = False
+
+
 class ExecutionStartRequest(BaseModel):
     ticker: str
     score_total: int
@@ -77,6 +85,66 @@ class FinishSimulationRequest(BaseModel):
     eur_per_usd: float = Field(gt=0)
 
 
+class AutomaticModeRequest(BaseModel):
+    enabled: bool
+    capital_usd: float | None = Field(default=None, ge=0)
+    eur_per_usd: float = Field(default=0.92, gt=0)
+
+
+class SimulatedAccountStore:
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or ROOT / "simulation_account.json"
+        self.lock = threading.Lock()
+
+    def _read(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return {
+                "cash": float(data.get("cash", 0)),
+                "total_deposits": float(data.get("total_deposits", 0)),
+                "updated_at": data.get("updated_at"),
+            }
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return {"cash": 0.0, "total_deposits": 0.0, "updated_at": None}
+
+    def _write(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(temporary, self.path)
+
+    def summary(self) -> dict[str, Any]:
+        with self.lock:
+            data = self._read()
+        return {
+            "connected": True,
+            "simulated": True,
+            "mode": "Simulación",
+            "currency": "USD",
+            "cash": data["cash"],
+            "assets_value": 0.0,
+            "equity": data["cash"],
+            "last_equity": None,
+            "session_pnl": None,
+            "session_return_pct": None,
+            "total_deposits": data["total_deposits"],
+            "updated_at": data["updated_at"],
+            "positions": [],
+        }
+
+    def deposit(self, amount_usd: float) -> dict[str, Any]:
+        with self.lock:
+            data = self._read()
+            data["cash"] += amount_usd
+            data["total_deposits"] += amount_usd
+            data["updated_at"] = datetime.now(ZoneInfo("UTC")).isoformat()
+            self._write(data)
+        return self.summary()
+
+
+SIMULATED_ACCOUNT = SimulatedAccountStore()
+
+
 class ExecutionManager:
     TERMINAL_STAGES = {"LIQUIDEZ", "COMPLETED", "CANCELLED", "EXPIRED", "FAILED"}
 
@@ -102,7 +170,7 @@ class ExecutionManager:
 
     @staticmethod
     def _now_et() -> datetime:
-        return datetime.now(ZoneInfo("America/New_York"))
+        return datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York"))
 
     @staticmethod
     def _parse_et(value: str) -> time:
@@ -667,6 +735,329 @@ class ExecutionManager:
 EXECUTION = ExecutionManager()
 
 
+class AutomaticManager:
+    def __init__(self) -> None:
+        self.state_path = ROOT / "automatic_state.json"
+        self.indicators_path = ROOT / "auto_indicators.json"
+        self.task: asyncio.Task[None] | None = None
+        self.enabled = os.getenv("AUTO_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+        self.url = os.getenv("AUTO_INDICATORS_URL", "").strip()
+        try:
+            stored = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            stored = {}
+        self.state = {
+            "enabled": self.enabled,
+            "capital_usd": float(stored.get("capital_usd", os.getenv("AUTO_CAPITAL_USD", 10000))),
+            "eur_per_usd": float(stored.get("eur_per_usd", os.getenv("AUTO_EUR_PER_USD", 0.92))),
+            "last_session": stored.get("last_session"),
+            "last_evaluation_at": stored.get("last_evaluation_at"),
+            "last_status": stored.get("last_status", "Esperando activación"),
+            "last_error": stored.get("last_error"),
+            "source": "URL" if self.url else "auto_indicators.json",
+        }
+
+    def _save(self) -> None:
+        temporary = self.state_path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(self.state, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, self.state_path)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {**self.state, "paper_ready": GATEWAY.status()["configured"] and GATEWAY.is_paper}
+
+    def configure(self, request: AutomaticModeRequest) -> dict[str, Any]:
+        self.state["enabled"] = request.enabled
+        if request.capital_usd is not None:
+            self.state["capital_usd"] = request.capital_usd
+        self.state["eur_per_usd"] = request.eur_per_usd
+        self.state["last_status"] = "Armado" if request.enabled else "Detenido"
+        self.state["last_error"] = None
+        self._save()
+        return self.snapshot()
+
+    def _load_indicators(self) -> dict[str, Any]:
+        payload: Any
+        if self.url:
+            request = urllib.request.Request(self.url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        else:
+            payload = json.loads(self.indicators_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and isinstance(payload.get("indicators"), dict):
+            payload = payload["indicators"]
+        if not isinstance(payload, dict):
+            raise ValueError("La fuente automática debe contener un objeto JSON de indicadores.")
+
+        required: set[str] = set()
+        for pairs in CONFIG.get("derived_differences", {}).values():
+            required.update(pairs)
+
+        def collect_condition_fields(condition: dict[str, Any]) -> None:
+            if "field" in condition:
+                required.add(condition["field"])
+            for item in condition.get("conditions", []):
+                collect_condition_fields(item)
+
+        for asset in CONFIG["assets"].values():
+            for rule in asset.get("score_rules", []) + asset.get("veto_rules", []):
+                required.add(rule["field"])
+                collect_condition_fields(rule["condition"])
+            for rule in asset.get("microstructure", []):
+                required.add(rule["field"])
+
+        derived_targets = set(CONFIG.get("derived_differences", {}).keys())
+        required -= derived_targets
+        missing = sorted(key for key in required if key not in payload)
+        if missing:
+            raise ValueError(f"Indicadores automáticos faltantes: {', '.join(missing[:12])}")
+        incomplete = [key for key in required if payload.get(key) is None]
+        if incomplete:
+            raise ValueError(f"Indicadores automáticos incompletos: {', '.join(incomplete[:12])}")
+        return payload
+
+    def _tick(self, force: bool = False) -> None:
+        if not self.state["enabled"] and not force:
+            return
+        now = EXECUTION._now_et()
+        session = now.date().isoformat()
+        evaluation = EXECUTION._parse_et(CONFIG["execution"]["premarket_entry_time_et"])
+        if not force and now.time() < evaluation:
+            return
+        connection = GATEWAY.status()
+        if not connection["configured"] or not connection["paper"]:
+            self.state["last_status"] = "Bloqueado"
+            self.state["last_error"] = "Alpaca Paper no está autenticado."
+            self._save()
+            return
+        try:
+            if not GATEWAY.is_trading_day(now.date()):
+                self.state["last_session"] = session
+                self.state["last_status"] = "No bursátil"
+                self._save()
+                return
+            indicators = _derive_indicators(self._load_indicators())
+            results = {ticker: calculate_asset(ticker, indicators) for ticker in CONFIG["assets"]}
+            ticker = _recommend(results, indicators)
+            self.state["last_session"] = session
+            self.state["last_evaluation_at"] = now.isoformat()
+            if not ticker:
+                self.state["last_status"] = "LIQUIDEZ"
+                self._save()
+                return
+            score = results[ticker]["score_total"]
+            configured_capital = float(self.state["capital_usd"])
+            capital_usd = GATEWAY.account_equity() if configured_capital == 0 else configured_capital
+            if capital_usd <= 0:
+                raise ValueError("El capital automático es cero o la cuenta Paper no tiene equity disponible.")
+            request = ExecutionStartRequest(
+                ticker=ticker,
+                score_total=score,
+                capital_usd=capital_usd,
+                eur_per_usd=float(self.state["eur_per_usd"]),
+                indicators=indicators,
+                mode="paper",
+                veto=results[ticker]["state"] == "En Veto",
+                confirmed=True,
+            )
+            if EXECUTION._is_active():
+                self.state["last_status"] = "Ejecución activa; supervisando posición"
+            else:
+                result = EXECUTION.start(request)
+                EXECUTION.start_worker()
+                self.state["last_status"] = "Ejecución iniciada" if result.get("started") else result.get("reason", "No iniciado")
+            self.state["last_error"] = None
+        except Exception as error:
+            self.state["last_status"] = "Error"
+            self.state["last_error"] = str(error)
+        self._save()
+
+    def run_now(self) -> dict[str, Any]:
+        self._tick(force=True)
+        return self.snapshot()
+
+    async def run(self) -> None:
+        while True:
+            await asyncio.to_thread(self._tick)
+            await asyncio.sleep(5)
+
+    def start_worker(self) -> None:
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self.run())
+
+    async def stop_worker(self) -> None:
+        if self.task:
+            self.task.cancel()
+            try:
+                await self.task
+            except asyncio.CancelledError:
+                pass
+
+
+AUTOMATIC = AutomaticManager()
+
+
+class DailyAutopilot:
+    def __init__(self) -> None:
+        self.state_path = ROOT / "daily_state.json"
+        self.task: asyncio.Task[None] | None = None
+        self.report = MacroDailyReport(ROOT, GATEWAY, CONFIG)
+        self.last_news_check = None
+        self.last_sondeo_check = None
+
+    def _read_state(self) -> dict[str, Any]:
+        try:
+            return json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def _write_state(self, state: dict[str, Any]) -> None:
+        temporary = self.state_path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, self.state_path)
+
+    def snapshot(self) -> dict[str, Any]:
+        now = EXECUTION._now_et()
+        state = self._read_state()
+        if state.get("date") != now.date().isoformat():
+            state = {"date": now.date().isoformat(), "status": "ESPERANDO 07:45 ET", "tasks": {}, "next_task": "07:45 ET escaneo diario", "hard_exit_done": False}
+        state["market_time_et"] = now.isoformat()
+        state["market_time_madrid"] = now.astimezone(ZoneInfo("Europe/Madrid")).isoformat()
+        return state
+
+    def _set(self, status: str, task: str, result: Any = None, next_task: str | None = None) -> dict[str, Any]:
+        now = EXECUTION._now_et()
+        state = self._read_state()
+        if state.get("date") != now.date().isoformat():
+            state = {"date": now.date().isoformat(), "status": status, "tasks": {}, "next_task": next_task, "hard_exit_done": False}
+        state["status"] = status
+        state["tasks"] = state.get("tasks", {})
+        state["tasks"][task] = {"at": now.isoformat(), "result": result}
+        if next_task:
+            state["next_task"] = next_task
+        self._write_state(state)
+        return state
+
+    def _guard(self, task: str) -> bool:
+        state = self._read_state()
+        return task not in state.get("tasks", {})
+
+    def start(self) -> None:
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self.run())
+
+    async def stop(self) -> None:
+        if self.task:
+            self.task.cancel()
+            try:
+                await self.task
+            except asyncio.CancelledError:
+                pass
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(self._tick)
+            except Exception as error:
+                self._set("ERROR AUTOPILOT", "error", str(error), "Reintentando en 5 segundos")
+            await asyncio.sleep(5)
+
+    def _tick(self) -> None:
+        now = EXECUTION._now_et()
+        if now.weekday() >= 5:
+            self._set("FIN DE SEMANA", "weekend", "Mercados cerrados", "Próximo día hábil")
+            return
+        state = self._read_state()
+        if state.get("date") != now.date().isoformat():
+            state = {"date": now.date().isoformat(), "status": "ESPERANDO 07:45 ET", "tasks": {}, "next_task": "07:45 ET escaneo diario", "hard_exit_done": False}
+            self._write_state(state)
+
+        if now.time() >= EXECUTION._parse_et("07:45:00") and self._guard("07_45_report"):
+            try:
+                report = self.report.run()
+                AUTOMATIC.state["breaking_veto"] = report["veto_breaking_news"]
+                AUTOMATIC._save()
+                self._set("ESCANEO COMPLETADO", "07_45_report", report, "08:28 ET sondeo rápido")
+            except Exception as error:
+                self._set("ERROR 07:45", "07_45_report", str(error), "Reintentando sondeo")
+
+        if EXECUTION._parse_et("08:28:00") <= now.time() <= EXECUTION._parse_et("08:35:00"):
+            sondeo_key = now.strftime("%H:%M")
+            last = self.last_sondeo_check
+            if last is None or (now.timestamp() - last) >= 30:
+                self.last_sondeo_check = now.timestamp()
+                try:
+                    report = self.report.run()
+                    AUTOMATIC.state["breaking_veto"] = report["veto_breaking_news"]
+                    AUTOMATIC._save()
+                    self._set("VIGILANDO PRE-MARKET", "sondeo_" + sondeo_key, report, "08:32 ET fase pre-market")
+                except Exception as error:
+                    self._set("ERROR SONDEO", "sondeo_" + sondeo_key, str(error), "Reintentando en 30 segundos")
+
+        if now.time() >= EXECUTION._parse_et("08:32:00") and self._guard("08_32_phase1"):
+            try:
+                if not AUTOMATIC.state.get("breaking_veto"):
+                    AUTOMATIC._tick(force=True)
+                self._set("VIGILANDO PRE-MARKET", "08_32_phase1", "evaluación premarket enviada", "09:30 ET transición regular")
+            except Exception as error:
+                self._set("ERROR 08:32", "08_32_phase1", str(error), "09:30 ET transición regular")
+
+        if EXECUTION._parse_et("08:32:00") <= now.time() <= EXECUTION._parse_et("15:52:00"):
+            last = self.last_news_check
+            if last is None or (now.timestamp() - last) >= 60:
+                self.last_news_check = now.timestamp()
+                try:
+                    report = self.report.run()
+                    AUTOMATIC.state["breaking_veto"] = report["veto_breaking_news"]
+                    AUTOMATIC._save()
+                    self._set("RADAR NOTICIAS ACTIVO", "news_radar", report, "09:45 ET ORB")
+                except Exception as error:
+                    self._set("ERROR RADAR", "news_radar", str(error), "Reintentando en 60 segundos")
+
+        if now.time() >= EXECUTION._parse_et("09:30:00") and self._guard("09_30_regular"):
+            self._set("TRANSICIÓN MERCADO REGULAR", "09_30_regular", "stop virtual desactivado por worker", "09:45 ET ORB")
+
+        if now.time() >= EXECUTION._parse_et("09:45:01") and self._guard("09_45_orb"):
+            self._set("OPERANDO ORB", "09_45_orb", "fase ORB evaluada por worker", "15:52 ET cierre obligatorio")
+
+        if now.time() >= EXECUTION._parse_et("15:52:00"):
+            state = self._read_state()
+            if not state.get("hard_exit_done"):
+                try:
+                    if GATEWAY.status()["configured"] and GATEWAY.is_paper:
+                        GATEWAY.close_all_positions(cancel_orders=True)
+                    execution = EXECUTION.snapshot().get("active") or {}
+                    log_path = ROOT / "trades_log.json"
+                    try:
+                        records = json.loads(log_path.read_text(encoding="utf-8"))
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        records = []
+                    records.append({
+                        "date_et": now.date().isoformat(),
+                        "closed_at_et": now.isoformat(),
+                        "ticker": execution.get("ticker"),
+                        "score_total": execution.get("score_total"),
+                        "mode": "50%+50%" if execution.get("strategy") == "STAR" else ("ORB" if execution.get("strategy") else None),
+                        "execution": "PAPER",
+                        "result_pct": None,
+                        "result_usd": None,
+                        "result_eur": None,
+                        "note": "Cierre diario automático; P&L pendiente de reconciliar fills.",
+                    })
+                    log_temporary = log_path.with_suffix(".json.tmp")
+                    log_temporary.write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
+                    os.replace(log_temporary, log_path)
+                    state["hard_exit_done"] = True
+                    state["status"] = "CERRADO"
+                    state["next_task"] = "Próximo día hábil"
+                    state.setdefault("tasks", {})["15_52_close"] = {"at": now.isoformat(), "result": "posiciones cerradas y órdenes canceladas"}
+                    self._write_state(state)
+                except Exception as error:
+                    self._set("ERROR CIERRE 15:52", "15_52_close", str(error), "Reintentando cierre")
+
+
+AUTOPILOT = DailyAutopilot()
+
+
 def _compare(value: Any, condition: dict[str, Any]) -> bool:
     if value is None:
         return False
@@ -817,8 +1208,126 @@ def get_config() -> dict[str, Any]:
     return CONFIG
 
 
+NEWS_SYMBOLS = ["QQQ", "QLD", "USO", "KRE", "TLT", "AAPL", "NVDA", "TSMC"]
+
+
+def _news_report(news: list[dict[str, Any]]) -> dict[str, Any]:
+    positive = ("beats", "strong", "raises", "cut", "cuts", "stimulus", "surge", "rally", "optimistic", "growth", "declines oil", "lower rates", "rate cut")
+    negative = ("miss", "weak", "tariff", "war", "attack", "downgrade", "crisis", "bankruptcy", "recession", "surge in", "higher rates", "rate hike", "inflation")
+    ticker_aliases = {"QLD": ("QQQ", "QLD", "nasdaq", "technology", "tech"), "USO": ("USO", "oil", "crude", "WTI", "OPEC"), "KRE": ("KRE", "regional bank", "banks", "bank"), "TLT": ("TLT", "treasury", "yield", "bond")}
+    articles_by_ticker: dict[str, list[dict[str, Any]]] = {ticker: [] for ticker in ticker_aliases}
+    for article in news:
+        text = f"{article.get('headline', '')} {article.get('summary', '')}".lower()
+        for ticker, aliases in ticker_aliases.items():
+            if any(alias.lower() in text for alias in aliases) or any(symbol.upper() in [str(s).upper() for s in article.get("symbols", [])] for symbol in aliases):
+                articles_by_ticker[ticker].append(article)
+
+    ticker_reports = {}
+    for ticker, articles in articles_by_ticker.items():
+        positive_count = 0
+        negative_count = 0
+        evidence = []
+        for article in articles[:8]:
+            text = f"{article.get('headline', '')} {article.get('summary', '')}".lower()
+            positive_count += sum(1 for term in positive if term in text)
+            negative_count += sum(1 for term in negative if term in text)
+            evidence.append({
+                "headline": article.get("headline", ""),
+                "source": article.get("source", ""),
+                "created_at": article.get("created_at", ""),
+                "url": article.get("url", ""),
+            })
+        if positive_count > negative_count:
+            tone = "Positivo"
+        elif negative_count > positive_count:
+            tone = "Negativo"
+        else:
+            tone = "Neutral"
+        ticker_reports[ticker] = {"tone": tone, "article_count": len(articles), "positive_signals": positive_count, "negative_signals": negative_count, "evidence": evidence}
+
+    combined = " ".join(f"{article.get('headline', '')} {article.get('summary', '')}" for article in news).lower()
+    suggestions = {
+        "china_stimulus": bool(re.search(r"china.{0,40}(stimulus|pbo[cC]|rrr|lpr)|stimulus.{0,40}china", combined)),
+        "new_us_china_tariff": bool(re.search(r"(us|united states).{0,50}china.{0,30}tariff|china.{0,50}(tariff|trade war)", combined)),
+        "taiwan_geopolitical_veto": bool(re.search(r"taiwan.{0,50}(tension|military|blockade|strait)|strait.{0,50}taiwan", combined)),
+        "chip_tariff_or_bis_block": bool(re.search(r"chip.{0,40}(tariff|ban|restriction)|bis.{0,30}(restriction|ban)", combined)),
+    }
+    return {
+        "generated_at": datetime.now(ZoneInfo("Europe/Madrid")).isoformat(),
+        "article_count": len(news),
+        "tickers": ticker_reports,
+        "suggested_qualitative_flags": suggestions,
+        "disclaimer": "Informe heurístico basado en titulares/resúmenes. No sustituye cifras oficiales ni debe activar operaciones automáticamente.",
+    }
+
+
+@app.get("/api/news-report")
+def news_report() -> dict[str, Any]:
+    connection = GATEWAY.status()
+    if not connection.get("configured") or not connection.get("paper"):
+        raise HTTPException(status_code=503, detail="Credenciales Alpaca Paper necesarias para consultar noticias.")
+    try:
+        news = GATEWAY.get_news(NEWS_SYMBOLS, limit=50)
+        return _news_report(news)
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"No se pudo generar el informe de noticias: {error}") from error
+
+
+@app.get("/api/live-analysis")
+def live_analysis() -> dict[str, Any]:
+    source_url = os.getenv("AUTO_INDICATORS_URL", "").strip()
+    source = "URL" if source_url else "auto_indicators.json"
+    try:
+        if source_url:
+            request = urllib.request.Request(source_url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        else:
+            payload = json.loads((ROOT / "auto_indicators.json").read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and isinstance(payload.get("indicators"), dict):
+            payload = payload["indicators"]
+        if not isinstance(payload, dict):
+            raise ValueError("La fuente debe contener un objeto JSON de indicadores.")
+        incomplete = [key for key, value in payload.items() if value is None]
+        if incomplete:
+            raise ValueError(f"Indicadores incompletos: {', '.join(incomplete[:8])}")
+        indicators = _derive_indicators(payload)
+        results = {ticker: calculate_asset(ticker, indicators) for ticker in CONFIG["assets"]}
+        selected = _recommend(results, indicators)
+        quotes = {}
+        connection = GATEWAY.status()
+        if connection.get("configured") and connection.get("paper"):
+            try:
+                quotes = GATEWAY.latest_quotes(list(CONFIG["assets"].keys()))
+            except Exception:
+                quotes = {}
+        return {
+            "ok": True,
+            "source": source,
+            "updated_at": datetime.now(ZoneInfo("Europe/Madrid")).isoformat(),
+            "assets": results,
+            "recommended": selected,
+            "recommendation_label": selected or "Liquidez",
+            "quotes": quotes,
+        }
+    except Exception as error:
+        return {
+            "ok": False,
+            "source": source,
+            "updated_at": datetime.now(ZoneInfo("Europe/Madrid")).isoformat(),
+            "assets": {},
+            "recommended": None,
+            "recommendation_label": "Liquidez",
+            "quotes": {},
+            "error": str(error),
+        }
+
+
 @app.get("/api/account/summary")
 def account_summary() -> dict[str, Any]:
+    connection = GATEWAY.status()
+    if not connection["configured"] or not connection["paper"]:
+        return SIMULATED_ACCOUNT.summary()
     try:
         return GATEWAY.account_summary()
     except RuntimeError as error:
@@ -827,14 +1336,55 @@ def account_summary() -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=f"No se pudieron leer los datos de cuenta: {error}") from error
 
 
+@app.post("/api/account/simulated-deposit")
+def simulated_deposit(request: SimulatedDepositRequest) -> dict[str, Any]:
+    if not request.confirmed:
+        raise HTTPException(status_code=400, detail="Confirma el aumento de saldo simulado.")
+    connection = GATEWAY.status()
+    if connection["configured"] and connection["paper"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Este botón solo modifica el saldo local de Simulación. El balance Paper se gestiona desde Alpaca.",
+        )
+    return SIMULATED_ACCOUNT.deposit(request.amount_usd)
+
+
 @app.on_event("startup")
-async def start_execution_worker() -> None:
+async def start_execution_workers() -> None:
     EXECUTION.start_worker()
+    AUTOMATIC.start_worker()
+    AUTOPILOT.start()
 
 
 @app.on_event("shutdown")
-async def stop_execution_worker() -> None:
+async def stop_execution_workers() -> None:
+    await AUTOPILOT.stop()
     await EXECUTION.stop_worker()
+    await AUTOMATIC.stop_worker()
+
+
+@app.get("/api/autopilot")
+def autopilot_status() -> dict[str, Any]:
+    return AUTOPILOT.snapshot()
+
+
+@app.get("/api/automatic")
+def automatic_status() -> dict[str, Any]:
+    return AUTOMATIC.snapshot()
+
+
+@app.post("/api/automatic")
+def automatic_configure(request: AutomaticModeRequest) -> dict[str, Any]:
+    return AUTOMATIC.configure(request)
+
+
+@app.post("/api/automatic/run-now")
+def automatic_run_now() -> dict[str, Any]:
+    if not GATEWAY.status()["configured"] or not GATEWAY.is_paper:
+        raise HTTPException(status_code=503, detail="La prueba automática inmediata requiere Alpaca Paper autenticado.")
+    if GATEWAY.has_open_positions():
+        raise HTTPException(status_code=409, detail="Hay posiciones abiertas; no se inicia una nueva evaluación automática.")
+    return AUTOMATIC.run_now()
 
 
 @app.get("/api/execution")
@@ -887,7 +1437,7 @@ def tracker() -> dict[str, Any]:
 
 @app.get("/api/status")
 def status() -> dict[str, Any]:
-    now_utc = datetime.now(ZoneInfo("UTC"))
+    now_utc = datetime.now(timezone.utc)
     return {
         "ok": True,
         "utc": now_utc.isoformat(),

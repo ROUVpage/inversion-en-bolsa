@@ -1,0 +1,12 @@
+{
+  "date": "2026-12-23",
+  "status": "ERROR 07:45",
+  "tasks": {
+    "07_45_report": {
+      "at": "2026-12-23T08:19:55.775210-05:00",
+      "result": "Fuente macro incompleta: cpi_pce_actual_pp, cpi_pce_consensus_pp, nfp_actual_k, nfp_consensus_k, unemployment_change_pp, ahe_actual_pp, ahe_consensus_pp, retail_actual_pct, retail_consensus_pct, gdp_actual_pct, gdp_consensus_pct, hy_spread_change_bps"
+    }
+  },
+  "next_task": "Reintentando sondeo",
+  "hard_exit_done": false
+}

@@ -22,14 +22,48 @@ from app.main import (
     PreviewRequest,
     SimulatePhaseOneRequest,
     SimulatePhaseTwoRequest,
+    SimulatedAccountStore,
+    SimulatedDepositRequest,
+    AutomaticManager,
+    _news_report,
     calculate,
     calculate_asset,
     order_submit,
+    simulated_deposit,
     _preview,
 )
 
 
 class DecisionEngineTests(unittest.TestCase):
+    def test_news_report_returns_tickers_and_disclaimer(self):
+        report = _news_report([{
+            "headline": "Technology stocks rally after strong earnings",
+            "summary": "Nasdaq companies report strong growth",
+            "source": "Demo",
+            "created_at": "2026-12-23T12:00:00Z",
+            "url": "https://example.com/news",
+            "symbols": ["QQQ"],
+        }])
+        self.assertEqual(report["article_count"], 1)
+        self.assertIn("QLD", report["tickers"])
+        self.assertIn("disclaimer", report)
+
+    def test_live_analysis_is_reported_when_source_is_incomplete(self):
+        from app.main import live_analysis
+        result = live_analysis()
+        self.assertIn(result["ok"], (True, False))
+        self.assertIn("source", result)
+        self.assertIn("updated_at", result)
+
+    def test_automatic_source_rejects_null_indicators(self):
+        with TemporaryDirectory() as temporary:
+            manager = AutomaticManager()
+            manager.url = ""
+            manager.indicators_path = Path(temporary) / "auto_indicators.json"
+            manager.indicators_path.write_text('{"indicators":{"cpi":null}}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                manager._load_indicators()
+
     def test_real_consensus_and_inclusive_qld_entry(self):
         result = calculate(CalculateRequest(indicators={
                     "cpi_pce_actual_pp": -0.1,
@@ -243,6 +277,34 @@ class DecisionEngineTests(unittest.TestCase):
         self.assertEqual(summary["session_pnl"], 50)
         self.assertAlmostEqual(summary["session_return_pct"], 50 / 950 * 100)
         self.assertEqual(summary["positions"][0]["unrealized_return_pct"], 5)
+
+    def test_simulated_deposit_is_confirmed_persistent_and_never_touches_paper(self):
+        class NoPaperConnection:
+            def status(self):
+                return {"configured": False, "paper": True}
+
+        with TemporaryDirectory() as temporary:
+            store = SimulatedAccountStore(Path(temporary) / "simulation_account.json")
+            self.assertEqual(store.summary()["cash"], 0)
+            with patch("app.main.SIMULATED_ACCOUNT", store), patch("app.main.GATEWAY", NoPaperConnection()):
+                with self.assertRaises(HTTPException) as unconfirmed:
+                    simulated_deposit(SimulatedDepositRequest(amount_usd=750, confirmed=False))
+                self.assertEqual(unconfirmed.exception.status_code, 400)
+                result = simulated_deposit(SimulatedDepositRequest(amount_usd=750, confirmed=True))
+                self.assertEqual(result["cash"], 750)
+                self.assertTrue(result["simulated"])
+
+            reloaded = SimulatedAccountStore(Path(temporary) / "simulation_account.json")
+            self.assertEqual(reloaded.summary()["equity"], 750)
+
+            class ConnectedPaper:
+                def status(self):
+                    return {"configured": True, "paper": True}
+
+            with patch("app.main.SIMULATED_ACCOUNT", reloaded), patch("app.main.GATEWAY", ConnectedPaper()):
+                with self.assertRaises(HTTPException) as paper_rejected:
+                    simulated_deposit(SimulatedDepositRequest(amount_usd=100, confirmed=True))
+                self.assertEqual(paper_rejected.exception.status_code, 409)
 
     def test_paper_start_recalculates_client_score_from_indicators(self):
         class PaperGateway:

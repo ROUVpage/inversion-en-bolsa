@@ -23,16 +23,43 @@ class AlpacaGateway:
 
     def status(self) -> dict[str, Any]:
         configured = bool(self.api_key and self.secret_key)
-        return {
-            "provider": "Alpaca",
-            "configured": configured,
-            "paper": self.is_paper,
-            "connected": False,
-            "data_feed": self.data_feed,
-            "message": "Credenciales Paper detectadas" if configured and self.is_paper else (
-                "Faltan credenciales en .env" if not configured else "Modo live detectado; las órdenes están bloqueadas"
-            ),
-        }
+        if not configured:
+            return {
+                "provider": "Alpaca",
+                "configured": False,
+                "paper": self.is_paper,
+                "connected": False,
+                "data_feed": self.data_feed,
+                "message": "Faltan credenciales en .env",
+            }
+        if not self.is_paper:
+            return {
+                "provider": "Alpaca",
+                "configured": True,
+                "paper": False,
+                "connected": False,
+                "data_feed": self.data_feed,
+                "message": "Modo live detectado; las órdenes están bloqueadas",
+            }
+        try:
+            account = self._trading_client().get_account()
+            return {
+                "provider": "Alpaca",
+                "configured": True,
+                "paper": True,
+                "connected": True,
+                "data_feed": self.data_feed,
+                "message": f"Conectado a Alpaca Paper ({account.status})",
+            }
+        except Exception as error:
+            return {
+                "provider": "Alpaca",
+                "configured": True,
+                "paper": True,
+                "connected": False,
+                "data_feed": self.data_feed,
+                "message": f"Credenciales presentes, pero Alpaca no pudo autenticar: {error}",
+            }
 
     def _trading_client(self) -> Any:
         if not self.is_paper or not self.config["safety"]["paper_trading_default"]:
@@ -63,6 +90,31 @@ class AlpacaGateway:
 
         return DataFeed.SIP if self.data_feed == "sip" else DataFeed.IEX
 
+    def get_news(self, symbols: list[str], limit: int = 50) -> list[dict[str, Any]]:
+        from alpaca.data.historical import NewsClient
+        from alpaca.data.requests import NewsRequest
+
+        news_client = NewsClient(self.api_key, self.secret_key)
+        response = news_client.get_news(
+            NewsRequest(symbols=",".join(symbols), limit=limit, include_content=True, exclude_contentless=True)
+        )
+        articles = response.data if hasattr(response, "data") else (response.get("news") if isinstance(response, dict) else [])
+        if isinstance(articles, dict):
+            articles = articles.values()
+        return [
+            {
+                "id": str(getattr(article, "id", "")),
+                "headline": getattr(article, "headline", "") or "",
+                "summary": getattr(article, "summary", "") or "",
+                "content": getattr(article, "content", "") or "",
+                "source": getattr(article, "source", "") or "",
+                "url": getattr(article, "url", "") or "",
+                "created_at": str(getattr(article, "created_at", "")),
+                "symbols": [str(symbol) for symbol in (getattr(article, "symbols", []) or [])],
+            }
+            for article in articles
+        ]
+
     def latest_quote(self, ticker: str) -> dict[str, float]:
         from alpaca.data.requests import StockLatestQuoteRequest
 
@@ -71,6 +123,19 @@ class AlpacaGateway:
         )
         quote = response[ticker]
         return {"bid": float(quote.bid_price), "ask": float(quote.ask_price)}
+
+    def latest_quotes(self, tickers: list[str]) -> dict[str, dict[str, float]]:
+        from alpaca.data.requests import StockLatestQuoteRequest
+
+        response = self._market_data_client().get_stock_latest_quote(
+            StockLatestQuoteRequest(symbol_or_symbols=tickers, feed=self._data_feed_value())
+        )
+        quotes = {}
+        for ticker in tickers:
+            quote = response.get(ticker)
+            if quote:
+                quotes[ticker] = {"bid": float(quote.bid_price), "ask": float(quote.ask_price)}
+        return quotes
 
     def latest_trade_price(self, ticker: str) -> float:
         from alpaca.data.requests import StockLatestTradeRequest
@@ -289,11 +354,11 @@ class AlpacaGateway:
             ],
         }
 
-    def close_all_positions(self) -> dict[str, Any]:
+    def close_all_positions(self, cancel_orders: bool = True) -> dict[str, Any]:
         if not self.config["safety"]["paper_trading_default"]:
             raise RuntimeError("El cierre automático solo está habilitado para Paper Trading.")
         client = self._trading_client()
-        responses = client.close_all_positions(cancel_orders=True)
+        responses = client.close_all_positions(cancel_orders=cancel_orders)
         return {
             "submitted": True,
             "paper": True,

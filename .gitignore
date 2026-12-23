@@ -4,4 +4,8 @@ __pycache__/
 *.py[cod]
 paper_execution.json
 trades_log.json
+simulation_account.json
+auto_indicators.json
+authorized_indicators.json
+automatic_state.json
 *.tmp

@@ -37,19 +37,28 @@
           <div><p class="eyebrow">MACRO STRATEGY · US SESSION</p><h1>Resumen de decisión</h1><p class="subhead">Señales, filtros operativos y selección única para la sesión.</p></div>
           <div class="session-badge"><span class="live-dot"></span><span id="session-label">ESPERANDO APERTURA</span></div>
         </div>
+        <section class="automatic-panel">
+          <div><p class="eyebrow">OPERACIÓN AUTOMÁTICA · PAPER ÚNICAMENTE</p><h2>Modo automático</h2><p id="automatic-status-text">Comprobando estado…</p></div>
+          <div class="automatic-controls"><label class="fomc-control"><input id="automatic-toggle" type="checkbox"><span class="switch"></span><span>Automático</span></label><label>Capital USD<input id="automatic-capital" type="number" min="0" step="100" value="10000"><small>0 = equity actual de Alpaca</small></label><button id="automatic-save" class="button button-primary" type="button">Guardar y activar</button><button id="automatic-run-now" class="button button-quiet" type="button">Ejecutar prueba ahora</button></div>
+          <small id="automatic-source">Fuente: auto_indicators.json</small>
+          <p class="automatic-help">Supervisión Paper continua: completa <code>auto_indicators.json</code> o configura <code>AUTO_INDICATORS_URL</code>; el JSON debe incluir indicadores y no contener <code>null</code>. El servidor reevalúa la fuente cada pocos segundos y solo inicia Alpaca Paper dentro de las ventanas configuradas. No rastrea páginas arbitrarias ni obtiene noticias/macroeconomía oficiales sin fuentes autorizadas/conector propio.</p>
+          <div class="autopilot-status"><span id="autopilot-state">ESPERANDO 07:45 ET</span><small id="autopilot-next">Próxima tarea</small><small id="autopilot-times">ET / CET</small></div>
+        </section>
         <section class="account-panel" aria-live="polite">
-          <div class="account-panel-heading"><div><p class="eyebrow">ALPACA PAPER · BALANCE ACTUAL</p><h2>Capital y posiciones</h2></div><div class="account-panel-actions"><span id="account-connection" class="soft-tag">SIMULACIÓN · SIN CONEXIÓN</span><button id="account-refresh" class="button button-quiet" type="button" title="Actualizar balance">Actualizar</button></div></div>
-          <div class="account-metrics">
-            <div class="account-metric"><span>CAPITAL TOTAL · EQUITY</span><b id="account-equity">--</b><small>efectivo + valor neto de cuenta</small></div>
-            <div class="account-metric"><span>EFECTIVO EN CUENTA</span><b id="account-cash">--</b><small>cash disponible/contable en Alpaca</small></div>
-            <div class="account-metric"><span>INVERTIDO EN ACTIVOS</span><b id="account-assets-value">--</b><small id="account-position-count">posiciones abiertas</small></div>
-            <div class="account-metric account-return"><span>RENTABILIDAD DE SESIÓN</span><b id="account-return-pct">--</b><small id="account-session-pnl">P&amp;L diario: --</small></div>
+          <div class="account-panel-heading"><div><p class="eyebrow">ALPACA PAPER · BALANCE ACTUAL</p><h2>Cuenta y efectivo</h2></div><div class="account-panel-actions"><span id="account-connection" class="soft-tag">CONECTANDO ALPACA</span><button id="account-refresh" class="button button-quiet" type="button" title="Actualizar balance">Actualizar</button></div></div>
+          <div class="account-metrics account-metrics-base">
+            <div class="account-metric"><span>CAPITAL TOTAL · EQUITY</span><b id="account-equity">--</b><small>efectivo + valor de cuenta</small></div>
+            <div class="account-metric"><span>EFECTIVO EN CUENTA</span><b id="account-cash">--</b><small>saldo disponible en Alpaca</small></div>
           </div>
-          <div class="account-holdings">
-            <div class="account-holdings-heading"><h3>Valor actual de mis activos</h3><span id="account-updated">Conecta Paper para cargar balance</span></div>
-            <div class="table-wrap"><table class="risk-table account-table"><thead><tr><th>Ticker</th><th>Cantidad</th><th>Precio actual</th><th>Valor de mercado</th><th>P&amp;L no realizado</th><th>Rentabilidad</th></tr></thead><tbody id="account-positions-body"><tr><td colspan="6">Sin cuenta Paper conectada.</td></tr></tbody></table></div>
+          <div id="active-operation-summary" class="active-operation-summary" hidden>
+            <div class="account-metric"><span>DINERO INVERTIDO EN ACTIVOS</span><b id="account-assets-value">--</b><small id="account-position-count">operación activa</small></div>
+            <div class="account-metric account-return"><span>RENTABILIDAD ACTUAL</span><b id="account-return-pct">--</b><small id="account-session-pnl">P&amp;L no realizado: --</small></div>
           </div>
-          <p id="account-message" class="account-message">Añade credenciales Paper en `.env` para ver el balance real. La interfaz no inventa valores mientras está en Simulación.</p>
+          <div id="account-holdings" class="account-holdings" hidden>
+            <div class="account-holdings-heading"><h3>Activos en operación</h3><span id="account-updated">Actualizando</span></div>
+            <div class="table-wrap"><table class="risk-table account-table"><thead><tr><th>Ticker</th><th>Cantidad</th><th>Precio actual</th><th>Valor de mercado</th><th>P&amp;L no realizado</th><th>Rentabilidad</th></tr></thead><tbody id="account-positions-body"></tbody></table></div>
+          </div>
+          <p id="account-message" class="account-message">El saldo mostrado procede de Alpaca Paper. Los datos de activos se muestran únicamente cuando existe una posición abierta.</p>
         </section>
         <section class="time-ribbon" aria-label="Relojes y cuenta atrás">
           <div class="clock-block"><span class="clock-label">NUEVA YORK <b>ET</b></span><strong id="clock-et">--:--:--</strong><small id="date-et">--</small></div>
@@ -63,27 +72,13 @@
           <button class="button button-primary" data-goto="calculator">Evaluar señales <span aria-hidden="true">↗</span></button>
         </section>
 
-        <section class="panel execution-panel">
-          <div class="panel-heading"><div><p class="eyebrow">EJECUCIÓN ESCALONADA · PAPER FIRST</p><h3 id="execution-mode-label">LIQUIDEZ</h3></div><div class="execution-badges"><span id="execution-stage" class="soft-tag">SIN SESIÓN</span><span id="stop-state" class="stop-state idle">SIN POSICIÓN</span></div></div>
-          <div class="execution-readings"><div><span>SPREAD ACTUAL</span><b id="execution-spread">--</b></div><div><span>OR_HIGH</span><b id="execution-or-high">--</b></div><div><span>VWAP</span><b id="execution-vwap">--</b></div><div><span>PRECIO</span><b id="execution-price">--</b></div></div>
-          <div class="phase-steps"><div class="phase-step" id="phase1-step"><span>FASE 1 · <b id="phase1-clock">08:32 ET / --:-- Madrid</b></span><b id="phase1-status">PRE-MERCADO</b></div><div class="phase-step" id="phase2-step"><span>FASE 2 · <b id="phase2-clock">09:45:01 ET / --:-- Madrid</b></span><b id="phase2-status">ORB + VWAP</b></div></div>
-          <p id="execution-times" class="execution-note">APERTURA 09:30 ET / --:-- Madrid · CIERRE 15:52 ET / --:-- Madrid</p>
-          <div class="simulation-controls">
-            <label>Bid<input id="sim-bid" type="number" min="0.01" step="0.01" placeholder="100.00"></label>
-            <label>Ask<input id="sim-ask" type="number" min="0.01" step="0.01" placeholder="100.05"></label>
-            <label>Precio actual<input id="sim-price" type="number" min="0.01" step="0.01" placeholder="100.20"></label>
-            <label>OR_High<input id="sim-or-high" type="number" min="0.01" step="0.01" placeholder="100.10"></label>
-            <label>VWAP<input id="sim-vwap" type="number" min="0.01" step="0.01" placeholder="100.00"></label>
-            <label>Capital asignado (USD)<input id="execution-capital" type="number" min="1" step="100" value="10000"></label>
-            <label>EUR por USD<input id="eur-per-usd" type="number" min="0.0001" step="0.0001" placeholder="Introducir cambio"></label>
-            <label>Resultado simulado (%)<input id="sim-result-pct" type="number" step="0.01" placeholder="Ej. 1.25"></label>
-          </div>
-          <div class="execution-actions"><button id="simulation-start" class="button button-quiet">Iniciar simulación</button><button id="paper-start" class="button button-primary">Activar Paper</button><button id="simulate-phase1" class="button button-quiet">Simular Fase 1</button><button id="simulate-phase2" class="button button-quiet">Simular Fase 2</button><button id="simulation-close" class="button button-quiet">Registrar cierre simulado</button><button id="simulation-cancel" class="button button-quiet">Cancelar sin posición</button></div>
-          <p class="execution-note">Las órdenes limit se dimensionan en acciones enteras por el límite de Alpaca: notional no está disponible para órdenes limit. La simulación no contacta el broker.</p>
-        </section>
-
-        <div class="section-line"><h2>Universo operable</h2><span>umbral de entrada ≥ 60 · máximo 1 posición</span></div>
+        <div class="section-line live-analysis-heading"><h2>Universo operable</h2><div class="live-analysis-status"><span id="live-analysis-indicator" class="live-analysis-dot"></span><span id="live-analysis-status">Análisis continuo: iniciando</span><small id="live-analysis-updated"></small></div></div>
         <section class="asset-grid" id="asset-grid" aria-live="polite"></section>
+        <section class="panel news-report-panel">
+          <div class="panel-heading"><div><p class="eyebrow">INFORME BASADO EN NOTICIAS · HEURÍSTICO</p><h3>Qué mueve los mercados ahora</h3></div><button id="news-report-refresh" class="button button-quiet" type="button">Actualizar informe</button></div>
+          <p id="news-report-status" class="execution-note">Pulsa actualizar para consultar noticias Alpaca y generar el informe.</p>
+          <div id="news-report-output" class="news-report-output"></div>
+        </section>
         <section class="below-grid">
           <div class="panel micro-panel"><div class="panel-heading"><div><p class="eyebrow">FILTROS DE APERTURA</p><h3>Microestructura</h3></div><span class="soft-tag">09:30:05 ET</span></div><div id="micro-summary" class="micro-summary"><p>Calcula los datos para comprobar los filtros de cada ETF.</p></div></div>
           <div class="panel priorities-panel"><div class="panel-heading"><div><p class="eyebrow">ORDEN DE SELECCIÓN</p><h3>Prioridad de activos</h3></div><span class="soft-tag">UNA SOLA ENTRADA</span></div><ol class="priority-list"><li><span>01</span><b>QLD</b><small>Nasdaq-100 · 2x</small></li><li><span>02</span><b>USO</b><small>WTI · 1x</small></li><li><span>03</span><b>KRE</b><small>Bancos regionales</small></li><li><span>04</span><b>TLT</b><small>Treasuries 20+Y</small></li></ol></div>
@@ -106,21 +101,20 @@
           <select id="block-filter" aria-label="Filtrar tipo"><option value="">DA y OA</option><option value="DA">Demanda agregada</option><option value="OA">Oferta agregada</option></select>
           <select id="impact-filter" aria-label="Filtrar impacto"><option value="">Todos los impactos</option><option value="high">Cambio grande</option><option value="context">Contexto / medio-largo</option></select>
         </div>
+        <section class="pdf-source-panel"><div class="panel-heading"><div><p class="eyebrow">FUENTES INCRUSTADAS EN EL PDF</p><h3>Inventario de enlaces del documento</h3></div><span id="pdf-source-count" class="soft-tag">0 enlaces</span></div><input id="pdf-source-search" type="search" placeholder="Buscar dominio o URL…"><div id="pdf-source-results" class="pdf-source-results"></div></section>
         <div id="library-results" class="library-results"></div>
       </section>
 
       <section class="view" id="view-risk">
         <div class="page-heading"><div><p class="eyebrow">ALPACA · TAMAÑO Y PROTECCIÓN</p><h1>Gestión de riesgo</h1><p class="subhead">Dimensionamiento por pérdida máxima prevista y parámetros exactos por activo.</p></div><span class="soft-tag">USD · LONG</span></div>
         <div class="risk-layout">
-          <div class="panel sizing-panel"><div class="panel-heading"><div><p class="eyebrow">SIMULADOR DE POSICIÓN</p><h3>Calcula tamaño</h3></div><span class="soft-tag">STOP INICIAL</span></div>
-            <form id="order-form" class="form-grid">
-              <label>Activo<select id="order-ticker"></select></label>
-              <label>Capital de cuenta (USD)<input id="account-capital" type="number" min="1" step="100" value="10000" required></label>
-              <label>Riesgo por operación (%)<input id="risk-percent" type="number" min="0.01" max="100" step="0.1" value="1" required></label>
-              <label>Precio de entrada (USD)<input id="entry-price" type="number" min="0.01" step="0.01" placeholder="Ej. 80.00" required></label>
-              <button class="button button-primary span-two" type="submit">Calcular y previsualizar</button>
+          <div class="panel sizing-panel risk-wizard"><div class="panel-heading"><div><p class="eyebrow">SIMULADOR GUIADO</p><h3>Cuánto comprar</h3></div><span class="soft-tag">3 PASOS</span></div>
+            <form id="order-form" class="risk-form">
+              <fieldset><legend><span>1</span> Define tu capital</legend><label>Saldo Alpaca o capital a usar (USD)<input id="account-capital" type="number" min="1" step="100" value="10000" required></label><button id="use-alpaca-balance" class="button button-quiet" type="button">Usar saldo Alpaca</button></fieldset>
+              <fieldset><legend><span>2</span> Elige cuánto arriesgar</legend><div class="risk-presets"><button type="button" data-risk="0.5">0,5%</button><button type="button" data-risk="1" class="active">1%</button><button type="button" data-risk="2">2%</button></div><label>Riesgo exacto (%)<input id="risk-percent" type="number" min="0.01" max="100" step="0.1" value="1" required></label></fieldset>
+              <fieldset><legend><span>3</span> Introduce activo y precio</legend><div class="risk-entry-grid"><label>Activo<select id="order-ticker"></select></label><label>Precio de entrada (USD)<input id="entry-price" type="number" min="0.01" step="0.01" placeholder="Ej. 80.00" required></label></div><button class="button button-primary" type="submit">Calcular tamaño seguro</button></fieldset>
             </form>
-            <div class="preview-result" id="preview-result"><p>Introduce capital, riesgo y precio de entrada para calcular acciones y pérdida máxima.</p></div>
+            <div class="preview-result risk-preview" id="preview-result"><p>Completa los tres pasos para calcular acciones y pérdida máxima.</p></div>
           </div>
           <div class="panel safeguards-panel"><div class="panel-heading"><div><p class="eyebrow">PROTECCIÓN DE CUENTA</p><h3>Salvaguardas</h3></div><span class="soft-tag">ACTIVAS</span></div>
             <ul class="safeguard-list"><li><span class="safeguard-icon">01</span><div><b>Posiciones simultáneas</b><small>Límite de una posición abierta</small></div><strong>1 MAX</strong></li><li><span class="safeguard-icon">02</span><div><b>Filtro de spread</b><small>Opening range · 09:30–09:31 ET</small></div><strong>≤ 0.08%</strong></li><li><span class="safeguard-icon">03</span><div><b>Kill-switch diario</b><small>Pérdida máxima de sesión</small></div><strong>−3.0%</strong></li><li><span class="safeguard-icon">04</span><div><b>Stops consecutivos</b><small>Bloqueo tras dos SL semanales</small></div><strong>2 SL</strong></li><li><span class="safeguard-icon">05</span><div><b>Día FOMC</b><small>Evaluar 14:05 ET · hard exit intacto</small></div><strong>14:05</strong></li></ul>

@@ -48,25 +48,25 @@ function setView(name) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-function renderAssets(results = null) {
+function renderAssets(results = null, pending = false, quotes = {}) {
   const assets = state.config.assets;
   const entries = Object.entries(assets);
   const host = $('#asset-grid');
   host.innerHTML = entries.map(([ticker, asset]) => {
     const result = results?.[ticker];
-    const score = result?.score_total ?? 0;
-    const stateName = result?.state ?? 'Liquidez';
+    const score = result?.score_total;
+    const stateName = pending ? 'Datos pendientes' : (result?.state ?? 'Liquidez');
     const stateClass = stateName === 'Operable' ? 'operable' : stateName === 'En Veto' ? 'veto' : 'liquidity';
     const fillClass = stateName === 'En Veto' ? 'veto' : stateName === 'Operable' ? '' : 'liquidity';
-    const scoreDisplay = score < 0 ? '−100' : String(score);
-    const width = Math.max(0, Math.min(score, 100));
+    const scoreDisplay = pending ? '—' : (score == null ? '0' : (score < 0 ? '−100' : String(score)));
+    const width = pending ? 0 : Math.max(0, Math.min(score ?? 0, 100));
     const vetoLabel = result?.vetoes?.[0] || '';
     return `<article class="asset-card ${result?.ticker === state.latest?.recommended ? 'is-recommended' : ''} ${stateName === 'En Veto' ? 'is-veto' : ''}">
       <div class="asset-top"><div class="ticker-name"><strong>${ticker}</strong><small>${asset.name}</small></div><span class="priority">${asset.priority}.º</span></div>
       <div class="asset-top"><span class="state-tag ${stateClass}">${stateName}</span>${result?.ticker === state.latest?.recommended ? '<span class="soft-tag">SELECCIÓN</span>' : ''}</div>
       <div class="score-row"><div class="score-value">${scoreDisplay}<span> / 100</span></div><div class="score-caption">${result ? `US ${result.scores.us} · Socios ${result.scores.partners} · Contexto ${result.scores.context}` : 'sin evaluar'}</div></div>
       <div class="score-track"><div class="score-fill ${fillClass}" style="width:${width}%"></div></div>
-      <div class="card-foot"><span>${result?.conflict ? 'Conflicto → score 0' : vetoLabel ? 'Veto automático' : result?.microstructure_failures?.length ? 'Filtro pendiente' : 'Retorno guía'}</span><b>${vetoLabel || asset.expected_return}</b></div>
+      <div class="card-foot"><span>${quotes?.[ticker] ? `Bid ${formatNumber(quotes[ticker].bid)} · Ask ${formatNumber(quotes[ticker].ask)}` : (result?.conflict ? 'Conflicto → score 0' : vetoLabel ? 'Veto automático' : result?.microstructure_failures?.length ? 'Filtro pendiente' : 'Retorno guía')}</span><b>${vetoLabel || asset.expected_return}</b></div>
     </article>`;
   }).join('');
 }
@@ -129,19 +129,53 @@ async function calculate() {
 }
 
 function updateExecutionLabel(active = null) {
+  const target = $('#execution-mode-label');
+  if (!target) return;
   if (active) {
-    $('#execution-mode-label').textContent = active.mode_label;
+    target.textContent = active.mode_label;
     return;
   }
   const ticker = state.latest?.recommended;
   if (!ticker) {
-    $('#execution-mode-label').textContent = 'LIQUIDEZ';
+    target.textContent = 'LIQUIDEZ';
     return;
   }
   const score = state.latest.assets[ticker].score_total;
-  $('#execution-mode-label').textContent = score >= 80
+  target.textContent = score >= 80
     ? 'MODO ESTRELLA 50%+50% (08:32 ET → 09:45 ET)'
     : 'MODO ORB (100% a las 09:45 ET)';
+}
+
+async function refreshLiveAnalysis() {
+  try {
+    const result = await api('/api/live-analysis');
+    const status = $('#live-analysis-status');
+    const updated = $('#live-analysis-updated');
+    if (!result.ok) {
+      status.textContent = `Análisis pausado: ${result.error}`;
+      $('#live-analysis-indicator')?.classList.add('error');
+      updated.textContent = result.source;
+      $('#recommended-ticker').textContent = 'LIQUIDEZ';
+      $('#recommendation-detail').textContent = 'La fuente no está completa. Completa los indicadores para iniciar el análisis.';
+      renderAssets(null, true);
+      $('#micro-summary').innerHTML = '<p>Microestructura pendiente hasta que la fuente macro esté completa.</p>';
+      return;
+    }
+    $('#live-analysis-indicator')?.classList.remove('error');
+    status.textContent = `Análisis continuo activo · ${result.source}`;
+    updated.textContent = `Actualizado ${new Date(result.updated_at).toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+    state.latest = result;
+    $('#recommended-ticker').textContent = result.recommended || 'LIQUIDEZ';
+    const selected = result.recommended ? result.assets[result.recommended] : null;
+    $('#recommendation-detail').textContent = selected
+      ? `${selected.name} · score ${selected.score_total}/100 · filtros sujetos a datos actualizados.`
+      : 'La fuente actual no permite una entrada operable. Mantener liquidez.';
+    renderAssets(result.assets, false, result.quotes || {});
+    renderMicrostructure(result.assets);
+  } catch (error) {
+    $('#live-analysis-status').textContent = `Análisis continuo sin respuesta: ${error.message}`;
+    $('#live-analysis-indicator')?.classList.add('error');
+  }
 }
 
 function renderExecution(snapshot) {
@@ -340,9 +374,57 @@ function updateCountdown(now) {
   $('#session-label').textContent = marketMinute >= 570 && marketMinute < 952 ? 'SESIÓN EN CURSO' : 'ESPERANDO APERTURA';
 }
 
+async function loadAutopilotStatus() {
+  try {
+    const status = await api('/api/autopilot');
+    $('#autopilot-state').textContent = status.status || 'ESPERANDO 07:45 ET';
+    $('#autopilot-next').textContent = `Próxima tarea: ${status.next_task || '--'}`;
+    $('#autopilot-times').textContent = status.market_time_et && status.market_time_madrid
+      ? `ET ${new Date(status.market_time_et).toLocaleTimeString('es-ES', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', second: '2-digit' })} · CET ${new Date(status.market_time_madrid).toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+      : 'ET / CET';
+  } catch (error) {
+    $('#autopilot-state').textContent = 'Planificador no disponible';
+  }
+}
+
+async function loadAutomaticStatus() {
+  try {
+    const status = await api('/api/automatic');
+    $('#automatic-toggle').checked = Boolean(status.enabled);
+    $('#automatic-capital').value = status.capital_usd;
+    $('#automatic-source').textContent = `Fuente: ${status.source}${status.last_session ? ` · última sesión ${status.last_session}` : ''}`;
+    const evaluation = status.last_evaluation_at ? ` · última evaluación ${new Date(status.last_evaluation_at).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : '';
+    $('#automatic-status-text').textContent = status.last_error ? `${status.last_status}: ${status.last_error}${evaluation}` : `${status.last_status}${evaluation}`;
+  } catch (error) {
+    $('#automatic-status-text').textContent = error.message;
+  }
+}
+
+async function loadNewsReport() {
+  const status = $('#news-report-status');
+  const output = $('#news-report-output');
+  status.textContent = 'Consultando noticias Alpaca…';
+  try {
+    const report = await api('/api/news-report');
+    status.textContent = `${report.article_count} artículos · ${report.disclaimer}`;
+    const tickerCards = Object.entries(report.tickers).map(([ticker, data]) => {
+      const evidence = data.evidence.slice(0, 3).map((item) => item.url
+        ? `<a href="${item.url}" target="_blank" rel="noopener noreferrer">${item.headline || 'Noticia'}</a>`
+        : `<span>${item.headline || 'Noticia'}</span>`).join('');
+      return `<article class="news-ticker-card"><header><strong>${ticker}</strong><span class="news-tone ${data.tone.toLowerCase()}">${data.tone}</span></header><small>${data.article_count} artículos · +${data.positive_signals} / −${data.negative_signals}</small><div class="news-evidence">${evidence || '<span>Sin evidencia vinculada</span>'}</div></article>`;
+    }).join('');
+    const flags = Object.entries(report.suggested_qualitative_flags).map(([key, value]) => `<span class="news-flag ${value ? 'active' : ''}">${key}: ${value ? 'sí' : 'no'}</span>`).join('');
+    output.innerHTML = `<div class="news-ticker-grid">${tickerCards}</div><div class="news-flags"><p class="eyebrow">SEÑALES CUALITATIVAS SUGERIDAS</p>${flags}</div>`;
+  } catch (error) {
+    status.textContent = error.message;
+    output.innerHTML = '';
+  }
+}
+
 async function loadStatus() {
   try {
     const status = await api('/api/status');
+    state.connection = status.connection;
     const paperReady = status.connection.configured && status.connection.paper;
     $('#mode-pill').innerHTML = `<i></i> ${paperReady ? 'PAPER' : 'SIMULACIÓN'}`;
     $('#mode-pill').classList.toggle('paper', paperReady);
@@ -367,33 +449,42 @@ function formatCurrency(value, currency = 'USD') {
 async function loadAccountSummary() {
   try {
     const account = await api('/api/account/summary');
+    state.accountSummary = account;
     const currency = account.currency || 'USD';
-    const sessionClass = account.session_pnl >= 0 ? 'positive' : 'negative';
-    $('#account-connection').textContent = `PAPER CONECTADO · ${currency}`;
+    const simulated = account.simulated === true;
+    const positions = account.positions || [];
+    const hasOperation = positions.length > 0;
+    const sessionClass = account.session_pnl == null ? '' : account.session_pnl >= 0 ? 'positive' : 'negative';
+    $('#account-connection').textContent = simulated ? 'SIMULACIÓN · LOCAL' : `PAPER CONECTADO · ${currency}`;
     $('#account-equity').textContent = formatCurrency(account.equity, currency);
     $('#account-cash').textContent = formatCurrency(account.cash, currency);
-    $('#account-assets-value').textContent = formatCurrency(account.assets_value, currency);
-    $('#account-position-count').textContent = `${account.positions.length} posición${account.positions.length === 1 ? '' : 'es'} abierta${account.positions.length === 1 ? '' : 's'}`;
-    $('#account-return-pct').textContent = `${account.session_return_pct >= 0 ? '+' : ''}${formatNumber(account.session_return_pct)}%`;
-    $('#account-return-pct').className = sessionClass;
-    $('#account-session-pnl').textContent = `P&L diario: ${formatCurrency(account.session_pnl, currency)}`;
-    $('#account-session-pnl').className = sessionClass;
-    $('#account-updated').textContent = `Actualizado ${new Date().toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit' })} Madrid`;
-    $('#account-message').textContent = `Rentabilidad de sesión calculada respecto al equity de cierre anterior (${formatCurrency(account.last_equity, currency)}).`;
-    $('#account-positions-body').innerHTML = account.positions.length ? account.positions.map((position) => `<tr><td>${position.ticker}</td><td>${formatNumber(position.quantity, 4)}</td><td>${formatCurrency(position.current_price, currency)}</td><td>${formatCurrency(position.market_value, currency)}</td><td class="${position.unrealized_pnl >= 0 ? 'positive' : 'negative'}">${formatCurrency(position.unrealized_pnl, currency)}</td><td class="${position.unrealized_return_pct >= 0 ? 'positive' : 'negative'}">${position.unrealized_return_pct >= 0 ? '+' : ''}${formatNumber(position.unrealized_return_pct)}%</td></tr>`).join('') : '<tr><td colspan="6">No hay posiciones abiertas.</td></tr>';
+    $('#active-operation-summary').hidden = !hasOperation;
+    $('#account-holdings').hidden = !hasOperation;
+    if (hasOperation) {
+      $('#account-assets-value').textContent = formatCurrency(account.assets_value, currency);
+      $('#account-position-count').textContent = `${positions.length} posición${positions.length === 1 ? '' : 'es'} activa${positions.length === 1 ? '' : 's'}`;
+      const unrealizedPnl = positions.reduce((sum, position) => sum + Number(position.unrealized_pnl || 0), 0);
+      const unrealizedPct = account.assets_value > 0 ? unrealizedPnl / (account.assets_value - unrealizedPnl) * 100 : 0;
+      $('#account-return-pct').textContent = `${unrealizedPct >= 0 ? '+' : ''}${formatNumber(unrealizedPct)}%`;
+      $('#account-return-pct').className = unrealizedPct >= 0 ? 'positive' : 'negative';
+      $('#account-session-pnl').textContent = `P&L no realizado: ${formatCurrency(unrealizedPnl, currency)}`;
+      $('#account-session-pnl').className = unrealizedPnl >= 0 ? 'positive' : 'negative';
+      $('#account-updated').textContent = `Actualizado ${new Date().toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit' })} Madrid`;
+      $('#account-positions-body').innerHTML = positions.map((position) => `<tr><td>${position.ticker}</td><td>${formatNumber(position.quantity, 4)}</td><td>${formatCurrency(position.current_price, currency)}</td><td>${formatCurrency(position.market_value, currency)}</td><td class="${position.unrealized_pnl >= 0 ? 'positive' : 'negative'}">${formatCurrency(position.unrealized_pnl, currency)}</td><td class="${position.unrealized_return_pct >= 0 ? 'positive' : 'negative'}">${position.unrealized_return_pct >= 0 ? '+' : ''}${formatNumber(position.unrealized_return_pct)}%</td></tr>`).join('');
+    }
+    $('#account-message').textContent = simulated
+      ? 'Saldo simulado local; el panel financiero real aparece al conectar Alpaca Paper.'
+      : 'Saldo sincronizado con Alpaca Paper. Los activos y su rentabilidad aparecen solo con posiciones abiertas.';
+    if (!simulated && Number.isFinite(Number(account.equity))) {
+      $('#account-capital').value = Math.round(Number(account.equity));
+    }
   } catch (error) {
-    $('#account-connection').textContent = 'SIMULACIÓN · SIN CONEXIÓN';
+    $('#account-connection').textContent = 'SIN CONEXIÓN ALPACA';
     $('#account-equity').textContent = '--';
     $('#account-cash').textContent = '--';
-    $('#account-assets-value').textContent = '--';
-    $('#account-position-count').textContent = 'No disponible';
-    $('#account-return-pct').textContent = '--';
-    $('#account-return-pct').className = '';
-    $('#account-session-pnl').textContent = 'P&L diario: --';
-    $('#account-session-pnl').className = '';
-    $('#account-updated').textContent = 'Esperando conexión Paper';
+    $('#active-operation-summary').hidden = true;
+    $('#account-holdings').hidden = true;
     $('#account-message').textContent = error.message;
-    $('#account-positions-body').innerHTML = '<tr><td colspan="6">Sin datos de posiciones. Conecta una cuenta Paper de Alpaca.</td></tr>';
   }
 }
 
@@ -442,72 +533,85 @@ function attachEvents() {
     },
   }));
   $('#account-refresh').addEventListener('click', loadAccountSummary);
-  $('#simulation-start').addEventListener('click', async () => {
-    try { await startExecution('simulation'); } catch (error) { showToast(error.message, true); }
-  });
-  $('#paper-start').addEventListener('click', () => {
+  $('#news-report-refresh')?.addEventListener('click', loadNewsReport);
+  $('#automatic-run-now').addEventListener('click', async () => {
     try {
-      const seed = executionSeed();
-      showConfirm({
-        title: `Activar Paper ${seed.ticker}`,
-        copy: `Se arma la estrategia ${seed.score_total >= 80 ? '50% premarket + 50% ORB' : 'ORB 100%'} para ${seed.ticker}, con capital máximo de $${formatNumber(seed.capital_usd)}. Solo cuenta Paper; las órdenes se ejecutarán según el horario ET.`,
-        confirmLabel: 'Armar ejecución Paper',
-        action: async () => startExecution('paper', true),
+      const status = await api('/api/automatic/run-now', { method: 'POST' });
+      $('#automatic-status-text').textContent = status.last_status;
+      showToast(status.last_error || status.last_status);
+      await loadExecution();
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  });
+  $('#automatic-save').addEventListener('click', async () => {
+    try {
+      const status = await api('/api/automatic', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: $('#automatic-toggle').checked, capital_usd: Number($('#automatic-capital').value), eur_per_usd: 0.92 }),
       });
-    } catch (error) { showToast(error.message, true); }
+      $('#automatic-status-text').textContent = status.last_status;
+      showToast(status.enabled ? 'Modo automático armado. Solo se abrirán posiciones Paper.' : 'Modo automático detenido.');
+    } catch (error) {
+      showToast(error.message, true);
+    }
   });
-  $('#simulate-phase1').addEventListener('click', async () => {
-    try {
-      const response = await api('/api/execution/simulate/phase1', { method: 'POST', body: JSON.stringify({ bid: Number($('#sim-bid').value), ask: Number($('#sim-ask').value), entry_price: Number($('#sim-ask').value) }) });
-      renderExecution(response);
-    } catch (error) { showToast(error.message, true); }
+  $('#use-alpaca-balance').addEventListener('click', () => {
+    const account = state.accountSummary;
+    if (!account || account.simulated) {
+      showToast('Conecta Alpaca Paper para usar el saldo real de esa cuenta.', true);
+      return;
+    }
+    $('#account-capital').value = Math.round(Number(account.equity));
+    showToast('Capital establecido al equity actual de Alpaca.');
   });
-  ['sim-bid', 'sim-ask'].forEach((id) => $(`#${id}`).addEventListener('input', () => {
-    const bid = Number($('#sim-bid').value);
-    const ask = Number($('#sim-ask').value);
-    $('#execution-spread').textContent = bid > 0 && ask >= bid ? `${formatNumber((ask - bid) / ask * 100, 4)}%` : '--';
+  $$('[data-risk]').forEach((button) => button.addEventListener('click', () => {
+    $$('[data-risk]').forEach((item) => item.classList.remove('active'));
+    button.classList.add('active');
+    $('#risk-percent').value = button.dataset.risk;
   }));
-  $('#simulate-phase2').addEventListener('click', async () => {
-    try {
-      const response = await api('/api/execution/simulate/phase2', { method: 'POST', body: JSON.stringify({ price: Number($('#sim-price').value), or_high: Number($('#sim-or-high').value), vwap: Number($('#sim-vwap').value) }) });
-      renderExecution(response);
-    } catch (error) { showToast(error.message, true); }
-  });
-  $('#simulation-close').addEventListener('click', async () => {
-    try {
-      const response = await api('/api/execution/simulate/close', { method: 'POST', body: JSON.stringify({ result_pct: Number($('#sim-result-pct').value), eur_per_usd: Number($('#eur-per-usd').value) }) });
-      renderExecution(response);
-      await loadTracker();
-      showToast('Cierre simulado registrado en el tracker.');
-    } catch (error) { showToast(error.message, true); }
-  });
-  $('#simulation-cancel').addEventListener('click', async () => {
-    try {
-      const response = await api('/api/execution/simulate/cancel', { method: 'POST' });
-      renderExecution(response);
-      showToast('Simulación cancelada sin posición.');
-    } catch (error) { showToast(error.message, true); }
-  });
+}
+
+function renderPdfSources() {
+  const urls = state.config.document_urls || [];
+  const input = $('#pdf-source-search');
+  const render = () => {
+    const query = input.value.trim().toLowerCase();
+    const filtered = urls.filter((url) => url.toLowerCase().includes(query));
+    $('#pdf-source-count').textContent = `${filtered.length} enlaces`;
+    $('#pdf-source-results').innerHTML = filtered.map((url) => {
+      const label = url.replace(/^https?:\/\//, '').replace(/\/$/, '')
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer"><span>${label}</span><small>${url}</small></a>`;
+    }).join('') || '<div class="empty-state">No hay enlaces que coincidan.</div>';
+  };
+  input.addEventListener('input', render);
+  render();
 }
 
 async function init() {
   try {
     state.config = await api('/api/config');
     renderInputs();
-    renderAssets();
+    renderAssets(null, true);
     renderCountryOptions();
     renderLibrary();
+    renderPdfSources();
     renderRiskTable();
     attachEvents();
     renderClock();
     setInterval(renderClock, 1000);
     await loadStatus();
+    await loadNewsReport();
+    await loadAutomaticStatus();
+    await loadAutopilotStatus();
+    setInterval(loadAutopilotStatus, 5000);
     await loadAccountSummary();
-    await loadExecution();
     await loadTracker();
+    await refreshLiveAnalysis();
+    setInterval(refreshLiveAnalysis, 5000);
     setInterval(loadStatus, 30000);
+    setInterval(loadNewsReport, 60000);
     setInterval(loadAccountSummary, 30000);
-    setInterval(loadExecution, 1000);
     setInterval(loadTracker, 15000);
   } catch (error) {
     showToast(`No se pudo iniciar el dashboard: ${error.message}`, true);

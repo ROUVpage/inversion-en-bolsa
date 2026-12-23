@@ -3,16 +3,30 @@
     "title": "Motor macro intradia Alpaca USD",
     "timezone_market": "America/New_York",
     "timezone_local": "Europe/Madrid",
-    "entry_window": ["09:30:05", "09:35:00"],
+    "entry_window": [
+      "09:30:05",
+      "09:35:00"
+    ],
     "standard_evaluation": "09:30:05",
     "fomc_evaluation": "14:05:00",
     "hard_exit": "15:52:00",
     "data_release": "08:30:00",
     "score_threshold": 60,
-    "block_caps": {"us": 70, "partners": 25, "context": 5},
+    "block_caps": {
+      "us": 70,
+      "partners": 25,
+      "context": 5
+    },
     "score_rule": "Score_Total = min(70, Score_US) + min(25, Score_Socios) + min(5, Score_Contexto)",
     "conflict_rule": "Una señal estadounidense positiva y otra señal estadounidense adversa en la misma sesión fuerzan total 0 (Liquidez), salvo que haya veto, que prevalece.",
-    "comparison_operators": {"gte": "mayor o igual que", "lte": "menor o igual que", "gt": "mayor que", "lt": "menor que", "between": "entre ambos límites, incluidos", "truthy": "verdadero"}
+    "comparison_operators": {
+      "gte": "mayor o igual que",
+      "lte": "menor o igual que",
+      "gt": "mayor que",
+      "lt": "menor que",
+      "between": "entre ambos límites, incluidos",
+      "truthy": "verdadero"
+    }
   },
   "safety": {
     "max_open_positions": 1,
@@ -40,155 +54,1063 @@
     "premarket_exit_limit_offset_pct": 0.1
   },
   "inputs": [
-    {"key":"cpi_pce_surprise_pp","label":"CPI / Core PCE MoM","unit":"puntos porcentuales","type":"pair","actual_key":"cpi_pce_actual_pp","consensus_key":"cpi_pce_consensus_pp","step":"0.01","group":"EE. UU."},
-    {"key":"nfp_surprise_k","label":"NFP: cambio de empleo","unit":"miles de empleos","type":"pair","actual_key":"nfp_actual_k","consensus_key":"nfp_consensus_k","step":"1","group":"EE. UU."},
-    {"key":"unemployment_change_pp","label":"Cambio de tasa de paro","unit":"puntos porcentuales","type":"number","step":"0.01","group":"EE. UU."},
-    {"key":"ahe_surprise_pp","label":"Average Hourly Earnings","unit":"puntos porcentuales","type":"pair","actual_key":"ahe_actual_pp","consensus_key":"ahe_consensus_pp","step":"0.01","group":"EE. UU."},
-    {"key":"retail_surprise_pct","label":"Retail Sales MoM","unit":"%","type":"pair","actual_key":"retail_actual_pct","consensus_key":"retail_consensus_pct","step":"0.1","group":"EE. UU."},
-    {"key":"gdp_surprise_pct","label":"PIB / GDP","unit":"%","type":"pair","actual_key":"gdp_actual_pct","consensus_key":"gdp_consensus_pct","step":"0.1","group":"EE. UU."},
-    {"key":"hy_spread_change_bps","label":"Cambio diferencial High Yield","unit":"pb (estable/baja: <= 0)","type":"number","step":"1","group":"EE. UU."},
-    {"key":"claims_surprise_k","label":"Jobless Claims","unit":"miles de solicitudes","type":"pair","actual_key":"claims_actual_k","consensus_key":"claims_consensus_k","step":"1","group":"EE. UU."},
-    {"key":"crude_inventory_surprise_m","label":"Inventarios de crudo EIA","unit":"millones de barriles","type":"pair","actual_key":"crude_inventory_actual_m","consensus_key":"crude_inventory_consensus_m","step":"0.1","group":"EE. UU."},
-    {"key":"wti_change_pct","label":"WTI: variación intradía","unit":"%","type":"number","step":"0.1","group":"Mercado"},
-    {"key":"us10y_change_bps","label":"US10Y: variación desde 08:25 ET","unit":"pb","type":"number","step":"1","group":"Mercado"},
-    {"key":"us30y_change_bps","label":"US30Y: variación desde 08:25 ET","unit":"pb","type":"number","step":"1","group":"Mercado"},
-    {"key":"qld_change_pct","label":"QLD / QQQ vs. cierre previo","unit":"%","type":"number","step":"0.01","group":"Microestructura"},
-    {"key":"kre_change_pct","label":"KRE vs. cierre previo","unit":"%","type":"number","step":"0.01","group":"Microestructura"},
-    {"key":"uso_spread_pct","label":"Spread bid-ask USO","unit":"%","type":"number","step":"0.001","group":"Microestructura"},
-    {"key":"uso_above_vwap","label":"WTI sobre VWAP intradía","type":"boolean","group":"Microestructura"},
-    {"key":"taiwan_exports_surprise_pct","label":"TSMC / Export Orders: crecimiento sobre consenso","unit":"% YoY","type":"number","step":"0.1","group":"Socios"},
-    {"key":"korea_chip_exports_yoy_pct","label":"Exportaciones de chips Corea del Sur","unit":"% YoY","type":"number","step":"0.1","group":"Socios"},
-    {"key":"usdjpy_change_pct","label":"USDJPY: cambio intradía","unit":"%","type":"number","step":"0.1","group":"Socios"},
-    {"key":"usdchf_change_pct","label":"USDCHF: cambio intradía","unit":"%","type":"number","step":"0.1","group":"Socios"},
-    {"key":"china_ppi_yoy_pct","label":"PPI China YoY","unit":"%","type":"number","step":"0.1","group":"Socios"},
-    {"key":"china_pmi","label":"PMI manufacturero China","unit":"índice","type":"number","step":"0.1","group":"Socios"},
-    {"key":"china_stimulus","label":"Nuevo estímulo monetario/fiscal chino","type":"boolean","group":"Socios"},
-    {"key":"china_property_stress","label":"Quiebra inmobiliaria / estrés severo China","type":"boolean","group":"Socios"},
-    {"key":"taiwan_geopolitical_veto","label":"Tensión/bloqueo en Estrecho de Taiwán","type":"boolean","group":"Socios"},
-    {"key":"chip_tariff_or_bis_block","label":"Nuevo arancel a chips o bloqueo BIS","type":"boolean","group":"Socios"},
-    {"key":"new_us_china_tariff","label":"Nuevo arancel EE. UU.-China","type":"boolean","group":"Socios"},
-    {"key":"boj_surprise_hike","label":"Subida sorpresa de tipos del BoJ","type":"boolean","group":"Socios"},
-    {"key":"opec_cut_k_bpd","label":"Recorte sorpresa OPEP","unit":"miles de barriles/día","type":"number","step":"50","group":"Socios"},
-    {"key":"opec_surprise_increase","label":"Aumento sorpresa de producción OPEP","type":"boolean","group":"Socios"},
-    {"key":"canada_supply_cut_or_crude_tariff","label":"Corte de suministro / arancel a crudo canadiense","type":"boolean","group":"Socios"},
-    {"key":"global_cb_hawkish","label":"BoE / SNB / BoC con tono hawkish","type":"boolean","group":"Socios"},
-    {"key":"freight_change_pct","label":"Fletes marítimos / FBX: cambio semanal","unit":"%","type":"number","step":"0.1","group":"Contexto"},
-    {"key":"mexico_border_normal","label":"Frontera México / T-MEC normal","type":"boolean","group":"Contexto"},
-    {"key":"new_us_mexico_tariff","label":"Nuevo arancel EE. UU.-México","type":"boolean","group":"Contexto"},
-    {"key":"macro_us_favorable","label":"Dato macro EE. UU. importante a favor (conflicto)","type":"boolean","group":"Conflicto EE. UU."},
-    {"key":"macro_us_adverse","label":"Dato macro EE. UU. importante en contra (conflicto)","type":"boolean","group":"Conflicto EE. UU."},
-    {"key":"us10y_micro_bps","label":"US10Y cambio microestructura desde 08:25 ET","unit":"pb","type":"number","step":"1","group":"Microestructura"}
+    {
+      "key": "cpi_pce_surprise_pp",
+      "label": "CPI / Core PCE MoM",
+      "unit": "puntos porcentuales",
+      "type": "pair",
+      "actual_key": "cpi_pce_actual_pp",
+      "consensus_key": "cpi_pce_consensus_pp",
+      "step": "0.01",
+      "group": "EE. UU."
+    },
+    {
+      "key": "nfp_surprise_k",
+      "label": "NFP: cambio de empleo",
+      "unit": "miles de empleos",
+      "type": "pair",
+      "actual_key": "nfp_actual_k",
+      "consensus_key": "nfp_consensus_k",
+      "step": "1",
+      "group": "EE. UU."
+    },
+    {
+      "key": "unemployment_change_pp",
+      "label": "Cambio de tasa de paro",
+      "unit": "puntos porcentuales",
+      "type": "number",
+      "step": "0.01",
+      "group": "EE. UU."
+    },
+    {
+      "key": "ahe_surprise_pp",
+      "label": "Average Hourly Earnings",
+      "unit": "puntos porcentuales",
+      "type": "pair",
+      "actual_key": "ahe_actual_pp",
+      "consensus_key": "ahe_consensus_pp",
+      "step": "0.01",
+      "group": "EE. UU."
+    },
+    {
+      "key": "retail_surprise_pct",
+      "label": "Retail Sales MoM",
+      "unit": "%",
+      "type": "pair",
+      "actual_key": "retail_actual_pct",
+      "consensus_key": "retail_consensus_pct",
+      "step": "0.1",
+      "group": "EE. UU."
+    },
+    {
+      "key": "gdp_surprise_pct",
+      "label": "PIB / GDP",
+      "unit": "%",
+      "type": "pair",
+      "actual_key": "gdp_actual_pct",
+      "consensus_key": "gdp_consensus_pct",
+      "step": "0.1",
+      "group": "EE. UU."
+    },
+    {
+      "key": "hy_spread_change_bps",
+      "label": "Cambio diferencial High Yield",
+      "unit": "pb (estable/baja: <= 0)",
+      "type": "number",
+      "step": "1",
+      "group": "EE. UU."
+    },
+    {
+      "key": "claims_surprise_k",
+      "label": "Jobless Claims",
+      "unit": "miles de solicitudes",
+      "type": "pair",
+      "actual_key": "claims_actual_k",
+      "consensus_key": "claims_consensus_k",
+      "step": "1",
+      "group": "EE. UU."
+    },
+    {
+      "key": "crude_inventory_surprise_m",
+      "label": "Inventarios de crudo EIA",
+      "unit": "millones de barriles",
+      "type": "pair",
+      "actual_key": "crude_inventory_actual_m",
+      "consensus_key": "crude_inventory_consensus_m",
+      "step": "0.1",
+      "group": "EE. UU."
+    },
+    {
+      "key": "wti_change_pct",
+      "label": "WTI: variación intradía",
+      "unit": "%",
+      "type": "number",
+      "step": "0.1",
+      "group": "Mercado"
+    },
+    {
+      "key": "us10y_change_bps",
+      "label": "US10Y: variación desde 08:25 ET",
+      "unit": "pb",
+      "type": "number",
+      "step": "1",
+      "group": "Mercado"
+    },
+    {
+      "key": "us30y_change_bps",
+      "label": "US30Y: variación desde 08:25 ET",
+      "unit": "pb",
+      "type": "number",
+      "step": "1",
+      "group": "Mercado"
+    },
+    {
+      "key": "qld_change_pct",
+      "label": "QLD / QQQ vs. cierre previo",
+      "unit": "%",
+      "type": "number",
+      "step": "0.01",
+      "group": "Microestructura"
+    },
+    {
+      "key": "kre_change_pct",
+      "label": "KRE vs. cierre previo",
+      "unit": "%",
+      "type": "number",
+      "step": "0.01",
+      "group": "Microestructura"
+    },
+    {
+      "key": "uso_spread_pct",
+      "label": "Spread bid-ask USO",
+      "unit": "%",
+      "type": "number",
+      "step": "0.001",
+      "group": "Microestructura"
+    },
+    {
+      "key": "uso_above_vwap",
+      "label": "WTI sobre VWAP intradía",
+      "type": "boolean",
+      "group": "Microestructura"
+    },
+    {
+      "key": "taiwan_exports_surprise_pct",
+      "label": "TSMC / Export Orders: crecimiento sobre consenso",
+      "unit": "% YoY",
+      "type": "number",
+      "step": "0.1",
+      "group": "Socios"
+    },
+    {
+      "key": "korea_chip_exports_yoy_pct",
+      "label": "Exportaciones de chips Corea del Sur",
+      "unit": "% YoY",
+      "type": "number",
+      "step": "0.1",
+      "group": "Socios"
+    },
+    {
+      "key": "usdjpy_change_pct",
+      "label": "USDJPY: cambio intradía",
+      "unit": "%",
+      "type": "number",
+      "step": "0.1",
+      "group": "Socios"
+    },
+    {
+      "key": "usdchf_change_pct",
+      "label": "USDCHF: cambio intradía",
+      "unit": "%",
+      "type": "number",
+      "step": "0.1",
+      "group": "Socios"
+    },
+    {
+      "key": "china_ppi_yoy_pct",
+      "label": "PPI China YoY",
+      "unit": "%",
+      "type": "number",
+      "step": "0.1",
+      "group": "Socios"
+    },
+    {
+      "key": "china_pmi",
+      "label": "PMI manufacturero China",
+      "unit": "índice",
+      "type": "number",
+      "step": "0.1",
+      "group": "Socios"
+    },
+    {
+      "key": "china_stimulus",
+      "label": "Nuevo estímulo monetario/fiscal chino",
+      "type": "boolean",
+      "group": "Socios"
+    },
+    {
+      "key": "china_property_stress",
+      "label": "Quiebra inmobiliaria / estrés severo China",
+      "type": "boolean",
+      "group": "Socios"
+    },
+    {
+      "key": "taiwan_geopolitical_veto",
+      "label": "Tensión/bloqueo en Estrecho de Taiwán",
+      "type": "boolean",
+      "group": "Socios"
+    },
+    {
+      "key": "chip_tariff_or_bis_block",
+      "label": "Nuevo arancel a chips o bloqueo BIS",
+      "type": "boolean",
+      "group": "Socios"
+    },
+    {
+      "key": "new_us_china_tariff",
+      "label": "Nuevo arancel EE. UU.-China",
+      "type": "boolean",
+      "group": "Socios"
+    },
+    {
+      "key": "boj_surprise_hike",
+      "label": "Subida sorpresa de tipos del BoJ",
+      "type": "boolean",
+      "group": "Socios"
+    },
+    {
+      "key": "opec_cut_k_bpd",
+      "label": "Recorte sorpresa OPEP",
+      "unit": "miles de barriles/día",
+      "type": "number",
+      "step": "50",
+      "group": "Socios"
+    },
+    {
+      "key": "opec_surprise_increase",
+      "label": "Aumento sorpresa de producción OPEP",
+      "type": "boolean",
+      "group": "Socios"
+    },
+    {
+      "key": "canada_supply_cut_or_crude_tariff",
+      "label": "Corte de suministro / arancel a crudo canadiense",
+      "type": "boolean",
+      "group": "Socios"
+    },
+    {
+      "key": "global_cb_hawkish",
+      "label": "BoE / SNB / BoC con tono hawkish",
+      "type": "boolean",
+      "group": "Socios"
+    },
+    {
+      "key": "freight_change_pct",
+      "label": "Fletes marítimos / FBX: cambio semanal",
+      "unit": "%",
+      "type": "number",
+      "step": "0.1",
+      "group": "Contexto"
+    },
+    {
+      "key": "mexico_border_normal",
+      "label": "Frontera México / T-MEC normal",
+      "type": "boolean",
+      "group": "Contexto"
+    },
+    {
+      "key": "new_us_mexico_tariff",
+      "label": "Nuevo arancel EE. UU.-México",
+      "type": "boolean",
+      "group": "Contexto"
+    },
+    {
+      "key": "macro_us_favorable",
+      "label": "Dato macro EE. UU. importante a favor (conflicto)",
+      "type": "boolean",
+      "group": "Conflicto EE. UU."
+    },
+    {
+      "key": "macro_us_adverse",
+      "label": "Dato macro EE. UU. importante en contra (conflicto)",
+      "type": "boolean",
+      "group": "Conflicto EE. UU."
+    },
+    {
+      "key": "us10y_micro_bps",
+      "label": "US10Y cambio microestructura desde 08:25 ET",
+      "unit": "pb",
+      "type": "number",
+      "step": "1",
+      "group": "Microestructura"
+    }
   ],
   "derived_differences": {
-    "cpi_pce_surprise_pp": ["cpi_pce_actual_pp", "cpi_pce_consensus_pp"],
-    "nfp_surprise_k": ["nfp_actual_k", "nfp_consensus_k"],
-    "ahe_surprise_pp": ["ahe_actual_pp", "ahe_consensus_pp"],
-    "retail_surprise_pct": ["retail_actual_pct", "retail_consensus_pct"],
-    "gdp_surprise_pct": ["gdp_actual_pct", "gdp_consensus_pct"],
-    "claims_surprise_k": ["claims_actual_k", "claims_consensus_k"],
-    "crude_inventory_surprise_m": ["crude_inventory_actual_m", "crude_inventory_consensus_m"]
+    "cpi_pce_surprise_pp": [
+      "cpi_pce_actual_pp",
+      "cpi_pce_consensus_pp"
+    ],
+    "nfp_surprise_k": [
+      "nfp_actual_k",
+      "nfp_consensus_k"
+    ],
+    "ahe_surprise_pp": [
+      "ahe_actual_pp",
+      "ahe_consensus_pp"
+    ],
+    "retail_surprise_pct": [
+      "retail_actual_pct",
+      "retail_consensus_pct"
+    ],
+    "gdp_surprise_pct": [
+      "gdp_actual_pct",
+      "gdp_consensus_pct"
+    ],
+    "claims_surprise_k": [
+      "claims_actual_k",
+      "claims_consensus_k"
+    ],
+    "crude_inventory_surprise_m": [
+      "crude_inventory_actual_m",
+      "crude_inventory_consensus_m"
+    ]
   },
   "assets": {
     "QLD": {
-      "name":"ProShares Ultra QQQ - Nasdaq-100 2x Long","priority":1,"expected_return":"+3.0% a +8.0%","max_loss_pct":3.0,"initial_stop_pct":-3.0,"sl_regular":-3.0,"sl_premarket":-3.0,"breakeven_trigger_pct":4.0,"trailing_start_pct":5.0,"trailing_initial_stop_pct":3.5,"trailing_step_trigger_pct":1.0,"trailing_step_raise_pct":1.0,"limit_buffer_pct":0.05,
-      "score_rules":[
-        {"block":"us","field":"cpi_pce_surprise_pp","points":40,"condition":{"op":"lte","value":-0.1},"label":"CPI/Core PCE por debajo del consenso"},
-        {"block":"us","field":"nfp_surprise_k","points":35,"condition":{"op":"all","conditions":[{"op":"between","min":-60,"max":-15},{"field":"nfp_actual_k","op":"gt","value":50},{"field":"unemployment_change_pp","op":"gte","value":0.1},{"field":"unemployment_change_pp","op":"lt","value":0.2}]},"label":"NFP sorpresa entre -60k y -15k, real > +50k y paro sube entre +0.1 y menos de +0.2 pp"},
-        {"block":"us","field":"ahe_surprise_pp","points":20,"condition":{"op":"lte","value":-0.1},"label":"Salarios por debajo del consenso"},
-        {"block":"us","field":"retail_surprise_pct","points":15,"condition":{"op":"all","conditions":[{"op":"between","min":0.1,"max":0.3},{"field":"cpi_pce_surprise_pp","op":"lte","value":0}]},"label":"Retail Sales entre +0.1% y +0.3% sin repunte de CPI/PCE"},
-        {"block":"partners","field":"taiwan_exports_surprise_pct","points":10,"condition":{"op":"gte","value":5},"label":"TSMC / pedidos Taiwán fuertes"},
-        {"block":"partners","field":"korea_chip_exports_yoy_pct","points":10,"condition":{"op":"gte","value":10},"label":"Exportaciones de chips Corea fuertes"},
-        {"block":"partners","field":"usdjpy_change_pct","points":10,"condition":{"op":"gte","value":0.2},"label":"USDJPY estable o al alza"},
-        {"block":"partners","field":"china_ppi_yoy_pct","points":10,"condition":{"op":"lte","value":-1.5},"label":"PPI China deflacionario"},
-        {"block":"context","field":"mexico_border_normal","points":0,"condition":{"op":"truthy"},"label":"Frontera México normal"}
+      "name": "ProShares Ultra QQQ - Nasdaq-100 2x Long",
+      "priority": 1,
+      "expected_return": "+3.0% a +8.0%",
+      "max_loss_pct": 3.0,
+      "initial_stop_pct": -3.0,
+      "sl_regular": -3.0,
+      "sl_premarket": -3.0,
+      "breakeven_trigger_pct": 4.0,
+      "trailing_start_pct": 5.0,
+      "trailing_initial_stop_pct": 3.5,
+      "trailing_step_trigger_pct": 1.0,
+      "trailing_step_raise_pct": 1.0,
+      "limit_buffer_pct": 0.05,
+      "score_rules": [
+        {
+          "block": "us",
+          "field": "cpi_pce_surprise_pp",
+          "points": 40,
+          "condition": {
+            "op": "lte",
+            "value": -0.1
+          },
+          "label": "CPI/Core PCE por debajo del consenso"
+        },
+        {
+          "block": "us",
+          "field": "nfp_surprise_k",
+          "points": 35,
+          "condition": {
+            "op": "all",
+            "conditions": [
+              {
+                "op": "between",
+                "min": -60,
+                "max": -15
+              },
+              {
+                "field": "nfp_actual_k",
+                "op": "gt",
+                "value": 50
+              },
+              {
+                "field": "unemployment_change_pp",
+                "op": "gte",
+                "value": 0.1
+              },
+              {
+                "field": "unemployment_change_pp",
+                "op": "lt",
+                "value": 0.2
+              }
+            ]
+          },
+          "label": "NFP sorpresa entre -60k y -15k, real > +50k y paro sube entre +0.1 y menos de +0.2 pp"
+        },
+        {
+          "block": "us",
+          "field": "ahe_surprise_pp",
+          "points": 20,
+          "condition": {
+            "op": "lte",
+            "value": -0.1
+          },
+          "label": "Salarios por debajo del consenso"
+        },
+        {
+          "block": "us",
+          "field": "retail_surprise_pct",
+          "points": 15,
+          "condition": {
+            "op": "all",
+            "conditions": [
+              {
+                "op": "between",
+                "min": 0.1,
+                "max": 0.3
+              },
+              {
+                "field": "cpi_pce_surprise_pp",
+                "op": "lte",
+                "value": 0
+              }
+            ]
+          },
+          "label": "Retail Sales entre +0.1% y +0.3% sin repunte de CPI/PCE"
+        },
+        {
+          "block": "partners",
+          "field": "taiwan_exports_surprise_pct",
+          "points": 10,
+          "condition": {
+            "op": "gte",
+            "value": 5
+          },
+          "label": "TSMC / pedidos Taiwán fuertes"
+        },
+        {
+          "block": "partners",
+          "field": "korea_chip_exports_yoy_pct",
+          "points": 10,
+          "condition": {
+            "op": "gte",
+            "value": 10
+          },
+          "label": "Exportaciones de chips Corea fuertes"
+        },
+        {
+          "block": "partners",
+          "field": "usdjpy_change_pct",
+          "points": 10,
+          "condition": {
+            "op": "gte",
+            "value": 0.2
+          },
+          "label": "USDJPY estable o al alza"
+        },
+        {
+          "block": "partners",
+          "field": "china_ppi_yoy_pct",
+          "points": 10,
+          "condition": {
+            "op": "lte",
+            "value": -1.5
+          },
+          "label": "PPI China deflacionario"
+        },
+        {
+          "block": "context",
+          "field": "mexico_border_normal",
+          "points": 0,
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Frontera México normal"
+        }
       ],
-      "veto_rules":[
-        {"field":"nfp_actual_k","condition":{"op":"lt","value":0},"label":"NFP real negativo"},
-        {"field":"unemployment_change_pp","condition":{"op":"gte","value":0.2},"label":"Paro sube 0.2 puntos o más"},
-        {"field":"cpi_pce_surprise_pp","condition":{"op":"gte","value":0.2},"label":"Inflación supera consenso en 0.2 pp o más"},
-        {"field":"ahe_surprise_pp","condition":{"op":"gte","value":0.2},"label":"Salarios superan consenso en 0.2 pp o más"},
-        {"field":"retail_surprise_pct","condition":{"op":"lte","value":-0.7},"label":"Retail Sales cae 0.7% o más vs. consenso"},
-        {"field":"taiwan_geopolitical_veto","condition":{"op":"truthy"},"label":"Tensión militar en Estrecho de Taiwán"},
-        {"field":"chip_tariff_or_bis_block","condition":{"op":"truthy"},"label":"Arancel a chips o bloqueo BIS"},
-        {"field":"new_us_china_tariff","condition":{"op":"truthy"},"label":"Nuevo arancel EE. UU.-China"},
-        {"field":"boj_surprise_hike","condition":{"op":"truthy"},"label":"Subida sorpresa de tipos BoJ"},
-        {"field":"usdjpy_change_pct","condition":{"op":"lte","value":-1.2},"label":"USDJPY cae 1.2% o más"},
-        {"field":"new_us_mexico_tariff","condition":{"op":"truthy"},"label":"Nuevo arancel EE. UU.-México"}
+      "veto_rules": [
+        {
+          "field": "nfp_actual_k",
+          "condition": {
+            "op": "lt",
+            "value": 0
+          },
+          "label": "NFP real negativo"
+        },
+        {
+          "field": "unemployment_change_pp",
+          "condition": {
+            "op": "gte",
+            "value": 0.2
+          },
+          "label": "Paro sube 0.2 puntos o más"
+        },
+        {
+          "field": "cpi_pce_surprise_pp",
+          "condition": {
+            "op": "gte",
+            "value": 0.2
+          },
+          "label": "Inflación supera consenso en 0.2 pp o más"
+        },
+        {
+          "field": "ahe_surprise_pp",
+          "condition": {
+            "op": "gte",
+            "value": 0.2
+          },
+          "label": "Salarios superan consenso en 0.2 pp o más"
+        },
+        {
+          "field": "retail_surprise_pct",
+          "condition": {
+            "op": "lte",
+            "value": -0.7
+          },
+          "label": "Retail Sales cae 0.7% o más vs. consenso"
+        },
+        {
+          "field": "taiwan_geopolitical_veto",
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Tensión militar en Estrecho de Taiwán"
+        },
+        {
+          "field": "chip_tariff_or_bis_block",
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Arancel a chips o bloqueo BIS"
+        },
+        {
+          "field": "new_us_china_tariff",
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Nuevo arancel EE. UU.-China"
+        },
+        {
+          "field": "boj_surprise_hike",
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Subida sorpresa de tipos BoJ"
+        },
+        {
+          "field": "usdjpy_change_pct",
+          "condition": {
+            "op": "lte",
+            "value": -1.2
+          },
+          "label": "USDJPY cae 1.2% o más"
+        },
+        {
+          "field": "new_us_mexico_tariff",
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Nuevo arancel EE. UU.-México"
+        }
       ],
-      "microstructure":[{"field":"qld_change_pct","op":"gt","value":0.15,"label":"QLD/QQQ > +0.15% vs. cierre previo"},{"field":"us10y_micro_bps","op":"lte","value":2,"label":"US10Y no sube más de 2 pb desde 08:25 ET"},{"field":"wti_change_pct","op":"lt","value":1.8,"label":"WTI < +1.8% intradía"}]
+      "microstructure": [
+        {
+          "field": "qld_change_pct",
+          "op": "gt",
+          "value": 0.15,
+          "label": "QLD/QQQ > +0.15% vs. cierre previo"
+        },
+        {
+          "field": "us10y_micro_bps",
+          "op": "lte",
+          "value": 2,
+          "label": "US10Y no sube más de 2 pb desde 08:25 ET"
+        },
+        {
+          "field": "wti_change_pct",
+          "op": "lt",
+          "value": 1.8,
+          "label": "WTI < +1.8% intradía"
+        }
+      ]
     },
     "USO": {
-      "name":"United States Oil Fund - WTI 1x Long","priority":2,"expected_return":"+2.0% a +6.0%","max_loss_pct":1.6,"initial_stop_pct":-1.6,"sl_regular":-1.6,"sl_premarket":-1.8,"breakeven_trigger_pct":2.0,"trailing_start_pct":3.0,"trailing_initial_stop_pct":2.0,"trailing_step_trigger_pct":1.5,"trailing_step_raise_pct":1.0,"limit_buffer_pct":0.05,
-      "score_rules":[
-        {"block":"us","field":"crude_inventory_surprise_m","points":45,"condition":{"op":"lte","value":-3},"label":"Inventarios EIA caen al menos 3.0M barriles vs. consenso"},
-        {"block":"us","field":"opec_cut_k_bpd","points":40,"condition":{"op":"gte","value":500},"label":"Recorte OPEP >= 500k bpd"},
-        {"block":"us","field":"wti_change_pct","points":40,"condition":{"op":"gte","value":2},"label":"WTI >= +2.0% intradía"},
-        {"block":"us","field":"macro_us_favorable","points":15,"condition":{"op":"truthy"},"label":"Macro EE. UU. neutral o demanda agregada al alza"},
-        {"block":"partners","field":"china_stimulus","points":20,"condition":{"op":"truthy"},"label":"Estímulo chino"},
-        {"block":"partners","field":"china_pmi","points":20,"condition":{"op":"gte","value":50.5},"label":"PMI China >= 50.5"},
-        {"block":"partners","field":"canada_supply_cut_or_crude_tariff","points":15,"condition":{"op":"truthy"},"label":"Corte de suministro / arancel al crudo canadiense"},
-        {"block":"context","field":"freight_change_pct","points":5,"condition":{"op":"gte","value":5},"label":"Fletes marítimos suben >= 5% semanal"}
+      "name": "United States Oil Fund - WTI 1x Long",
+      "priority": 2,
+      "expected_return": "+2.0% a +6.0%",
+      "max_loss_pct": 1.6,
+      "initial_stop_pct": -1.6,
+      "sl_regular": -1.6,
+      "sl_premarket": -1.8,
+      "breakeven_trigger_pct": 2.0,
+      "trailing_start_pct": 3.0,
+      "trailing_initial_stop_pct": 2.0,
+      "trailing_step_trigger_pct": 1.5,
+      "trailing_step_raise_pct": 1.0,
+      "limit_buffer_pct": 0.05,
+      "score_rules": [
+        {
+          "block": "us",
+          "field": "crude_inventory_surprise_m",
+          "points": 45,
+          "condition": {
+            "op": "lte",
+            "value": -3
+          },
+          "label": "Inventarios EIA caen al menos 3.0M barriles vs. consenso"
+        },
+        {
+          "block": "us",
+          "field": "opec_cut_k_bpd",
+          "points": 40,
+          "condition": {
+            "op": "gte",
+            "value": 500
+          },
+          "label": "Recorte OPEP >= 500k bpd"
+        },
+        {
+          "block": "us",
+          "field": "wti_change_pct",
+          "points": 40,
+          "condition": {
+            "op": "gte",
+            "value": 2
+          },
+          "label": "WTI >= +2.0% intradía"
+        },
+        {
+          "block": "us",
+          "field": "macro_us_favorable",
+          "points": 15,
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Macro EE. UU. neutral o demanda agregada al alza"
+        },
+        {
+          "block": "partners",
+          "field": "china_stimulus",
+          "points": 20,
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Estímulo chino"
+        },
+        {
+          "block": "partners",
+          "field": "china_pmi",
+          "points": 20,
+          "condition": {
+            "op": "gte",
+            "value": 50.5
+          },
+          "label": "PMI China >= 50.5"
+        },
+        {
+          "block": "partners",
+          "field": "canada_supply_cut_or_crude_tariff",
+          "points": 15,
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Corte de suministro / arancel al crudo canadiense"
+        },
+        {
+          "block": "context",
+          "field": "freight_change_pct",
+          "points": 5,
+          "condition": {
+            "op": "gte",
+            "value": 5
+          },
+          "label": "Fletes marítimos suben >= 5% semanal"
+        }
       ],
-      "veto_rules":[
-        {"field":"crude_inventory_surprise_m","condition":{"op":"gte","value":4},"label":"Inventarios EIA aumentan >= 4.0M barriles"},
-        {"field":"opec_surprise_increase","condition":{"op":"truthy"},"label":"Aumento sorpresa de producción OPEP"},
-        {"field":"nfp_actual_k","condition":{"op":"lt","value":0},"label":"NFP real negativo"},
-        {"field":"unemployment_change_pp","condition":{"op":"gte","value":0.2},"label":"Paro sube 0.2 puntos o más"},
-        {"field":"retail_surprise_pct","condition":{"op":"lte","value":-0.7},"label":"Retail Sales <= -0.7%"},
-        {"field":"china_pmi","condition":{"op":"lt","value":49},"label":"PMI China < 49"},
-        {"field":"china_property_stress","condition":{"op":"truthy"},"label":"Quiebra inmobiliaria / estrés severo China"}
+      "veto_rules": [
+        {
+          "field": "crude_inventory_surprise_m",
+          "condition": {
+            "op": "gte",
+            "value": 4
+          },
+          "label": "Inventarios EIA aumentan >= 4.0M barriles"
+        },
+        {
+          "field": "opec_surprise_increase",
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Aumento sorpresa de producción OPEP"
+        },
+        {
+          "field": "nfp_actual_k",
+          "condition": {
+            "op": "lt",
+            "value": 0
+          },
+          "label": "NFP real negativo"
+        },
+        {
+          "field": "unemployment_change_pp",
+          "condition": {
+            "op": "gte",
+            "value": 0.2
+          },
+          "label": "Paro sube 0.2 puntos o más"
+        },
+        {
+          "field": "retail_surprise_pct",
+          "condition": {
+            "op": "lte",
+            "value": -0.7
+          },
+          "label": "Retail Sales <= -0.7%"
+        },
+        {
+          "field": "china_pmi",
+          "condition": {
+            "op": "lt",
+            "value": 49
+          },
+          "label": "PMI China < 49"
+        },
+        {
+          "field": "china_property_stress",
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Quiebra inmobiliaria / estrés severo China"
+        }
       ],
-      "microstructure":[{"field":"uso_above_vwap","op":"truthy","label":"WTI por encima de VWAP intradía"},{"field":"uso_spread_pct","op":"lte","value":0.03,"label":"Spread USO <= 0.03%"}]
+      "microstructure": [
+        {
+          "field": "uso_above_vwap",
+          "op": "truthy",
+          "label": "WTI por encima de VWAP intradía"
+        },
+        {
+          "field": "uso_spread_pct",
+          "op": "lte",
+          "value": 0.03,
+          "label": "Spread USO <= 0.03%"
+        }
+      ]
     },
     "KRE": {
-      "name":"SPDR S&P Regional Banking ETF - bancos regionales 1x Long","priority":3,"expected_return":"+2.5% a +6.0%","max_loss_pct":2.5,"initial_stop_pct":-2.5,"sl_regular":-2.5,"sl_premarket":-2.5,"breakeven_trigger_pct":2.8,"trailing_start_pct":3.5,"trailing_initial_stop_pct":2.2,"trailing_step_trigger_pct":1.2,"trailing_step_raise_pct":1.0,"limit_buffer_pct":0.05,
-      "score_rules":[
-        {"block":"us","field":"nfp_actual_k","points":45,"condition":{"op":"all","conditions":[{"op":"gte","value":50},{"op":"any","conditions":[{"field":"retail_surprise_pct","op":"gte","value":0.4},{"field":"gdp_surprise_pct","op":"gte","value":0.4}]}]},"label":"NFP real >= +50k y Retail Sales o PIB sorpresa >= +0.4%"},
-        {"block":"us","field":"cpi_pce_surprise_pp","points":35,"condition":{"op":"gte","value":0.1},"label":"CPI/PCE sorpresa >= +0.1 pp"},
-        {"block":"us","field":"ahe_surprise_pp","points":35,"condition":{"op":"gte","value":0.2},"label":"Salarios sorpresa >= +0.2 pp"},
-        {"block":"us","field":"hy_spread_change_bps","points":10,"condition":{"op":"lte","value":0},"label":"Diferencial High Yield estable o bajando"},
-        {"block":"partners","field":"global_cb_hawkish","points":15,"condition":{"op":"truthy"},"label":"BoE/SNB/BoC hawkish"},
-        {"block":"partners","field":"usdchf_change_pct","points":10,"condition":{"op":"gte","value":0.1},"label":"USDCHF estable o al alza >= +0.1%"}
+      "name": "SPDR S&P Regional Banking ETF - bancos regionales 1x Long",
+      "priority": 3,
+      "expected_return": "+2.5% a +6.0%",
+      "max_loss_pct": 2.5,
+      "initial_stop_pct": -2.5,
+      "sl_regular": -2.5,
+      "sl_premarket": -2.5,
+      "breakeven_trigger_pct": 2.8,
+      "trailing_start_pct": 3.5,
+      "trailing_initial_stop_pct": 2.2,
+      "trailing_step_trigger_pct": 1.2,
+      "trailing_step_raise_pct": 1.0,
+      "limit_buffer_pct": 0.05,
+      "score_rules": [
+        {
+          "block": "us",
+          "field": "nfp_actual_k",
+          "points": 45,
+          "condition": {
+            "op": "all",
+            "conditions": [
+              {
+                "op": "gte",
+                "value": 50
+              },
+              {
+                "op": "any",
+                "conditions": [
+                  {
+                    "field": "retail_surprise_pct",
+                    "op": "gte",
+                    "value": 0.4
+                  },
+                  {
+                    "field": "gdp_surprise_pct",
+                    "op": "gte",
+                    "value": 0.4
+                  }
+                ]
+              }
+            ]
+          },
+          "label": "NFP real >= +50k y Retail Sales o PIB sorpresa >= +0.4%"
+        },
+        {
+          "block": "us",
+          "field": "cpi_pce_surprise_pp",
+          "points": 35,
+          "condition": {
+            "op": "gte",
+            "value": 0.1
+          },
+          "label": "CPI/PCE sorpresa >= +0.1 pp"
+        },
+        {
+          "block": "us",
+          "field": "ahe_surprise_pp",
+          "points": 35,
+          "condition": {
+            "op": "gte",
+            "value": 0.2
+          },
+          "label": "Salarios sorpresa >= +0.2 pp"
+        },
+        {
+          "block": "us",
+          "field": "hy_spread_change_bps",
+          "points": 10,
+          "condition": {
+            "op": "lte",
+            "value": 0
+          },
+          "label": "Diferencial High Yield estable o bajando"
+        },
+        {
+          "block": "partners",
+          "field": "global_cb_hawkish",
+          "points": 15,
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "BoE/SNB/BoC hawkish"
+        },
+        {
+          "block": "partners",
+          "field": "usdchf_change_pct",
+          "points": 10,
+          "condition": {
+            "op": "gte",
+            "value": 0.1
+          },
+          "label": "USDCHF estable o al alza >= +0.1%"
+        }
       ],
-      "veto_rules":[
-        {"field":"nfp_actual_k","condition":{"op":"lt","value":0},"label":"NFP real negativo"},
-        {"field":"unemployment_change_pp","condition":{"op":"gte","value":0.2},"label":"Paro sube 0.2 puntos o más"},
-        {"field":"wti_change_pct","condition":{"op":"gte","value":2},"label":"WTI >= +2.0%: prioridad a USO"},
-        {"field":"hy_spread_change_bps","condition":{"op":"gte","value":15},"label":"High Yield spread sube >= 15 pb/día"},
-        {"field":"usdchf_change_pct","condition":{"op":"lte","value":-0.8},"label":"USDCHF cae >= 0.8% (pánico/refugio)"},
-        {"field":"retail_surprise_pct","condition":{"op":"lte","value":-0.7},"label":"Retail Sales <= -0.7%"}
+      "veto_rules": [
+        {
+          "field": "nfp_actual_k",
+          "condition": {
+            "op": "lt",
+            "value": 0
+          },
+          "label": "NFP real negativo"
+        },
+        {
+          "field": "unemployment_change_pp",
+          "condition": {
+            "op": "gte",
+            "value": 0.2
+          },
+          "label": "Paro sube 0.2 puntos o más"
+        },
+        {
+          "field": "wti_change_pct",
+          "condition": {
+            "op": "gte",
+            "value": 2
+          },
+          "label": "WTI >= +2.0%: prioridad a USO"
+        },
+        {
+          "field": "hy_spread_change_bps",
+          "condition": {
+            "op": "gte",
+            "value": 15
+          },
+          "label": "High Yield spread sube >= 15 pb/día"
+        },
+        {
+          "field": "usdchf_change_pct",
+          "condition": {
+            "op": "lte",
+            "value": -0.8
+          },
+          "label": "USDCHF cae >= 0.8% (pánico/refugio)"
+        },
+        {
+          "field": "retail_surprise_pct",
+          "condition": {
+            "op": "lte",
+            "value": -0.7
+          },
+          "label": "Retail Sales <= -0.7%"
+        }
       ],
-      "microstructure":[{"field":"kre_change_pct","op":"gt","value":0.2,"label":"KRE > +0.20% vs. cierre previo"},{"field":"us10y_change_bps","op":"between","min":2,"max":10,"label":"US10Y sube entre +2 y +10 pb"},{"field":"us10y_change_bps","op":"gt","value":15,"kind":"veto","label":"US10Y sube más de 15 pb: veto"}]
+      "microstructure": [
+        {
+          "field": "kre_change_pct",
+          "op": "gt",
+          "value": 0.2,
+          "label": "KRE > +0.20% vs. cierre previo"
+        },
+        {
+          "field": "us10y_change_bps",
+          "op": "between",
+          "min": 2,
+          "max": 10,
+          "label": "US10Y sube entre +2 y +10 pb"
+        },
+        {
+          "field": "us10y_change_bps",
+          "op": "gt",
+          "value": 15,
+          "kind": "veto",
+          "label": "US10Y sube más de 15 pb: veto"
+        }
+      ]
     },
     "TLT": {
-      "name":"iShares 20+ Year Treasury Bond ETF - Treasury 1x Long","priority":4,"expected_return":"+1.5% a +3.5%","max_loss_pct":1.5,"initial_stop_pct":-1.5,"sl_regular":-1.5,"sl_premarket":-1.5,"breakeven_trigger_pct":1.5,"trailing_start_pct":2.2,"trailing_initial_stop_pct":1.2,"trailing_step_trigger_pct":0.8,"trailing_step_raise_pct":0.5,"limit_buffer_pct":0.03,
-      "score_rules":[
-        {"block":"us","field":"cpi_pce_surprise_pp","points":40,"condition":{"op":"lte","value":-0.1},"label":"Inflación/salarios por debajo del consenso"},
-        {"block":"us","field":"nfp_surprise_k","points":35,"condition":{"op":"lt","value":-15},"label":"NFP sorpresa < -15k"},
-        {"block":"us","field":"claims_surprise_k","points":35,"condition":{"op":"gte","value":15},"label":"Claims sorpresa >= +15k"},
-        {"block":"us","field":"wti_change_pct","points":20,"condition":{"op":"lte","value":-2.5},"label":"WTI cae <= -2.5% intradía"},
-        {"block":"partners","field":"taiwan_geopolitical_veto","points":15,"condition":{"op":"truthy"},"label":"Tensión geopolítica en Taiwán"},
-        {"block":"partners","field":"china_ppi_yoy_pct","points":15,"condition":{"op":"lte","value":0},"label":"PPI chino negativo"},
-        {"block":"partners","field":"usdchf_change_pct","points":15,"condition":{"op":"all","conditions":[{"op":"lte","value":-0.4},{"field":"usdjpy_change_pct","op":"lte","value":-0.4}]},"label":"USDCHF y USDJPY caen <= -0.4%"}
+      "name": "iShares 20+ Year Treasury Bond ETF - Treasury 1x Long",
+      "priority": 4,
+      "expected_return": "+1.5% a +3.5%",
+      "max_loss_pct": 1.5,
+      "initial_stop_pct": -1.5,
+      "sl_regular": -1.5,
+      "sl_premarket": -1.5,
+      "breakeven_trigger_pct": 1.5,
+      "trailing_start_pct": 2.2,
+      "trailing_initial_stop_pct": 1.2,
+      "trailing_step_trigger_pct": 0.8,
+      "trailing_step_raise_pct": 0.5,
+      "limit_buffer_pct": 0.03,
+      "score_rules": [
+        {
+          "block": "us",
+          "field": "cpi_pce_surprise_pp",
+          "points": 40,
+          "condition": {
+            "op": "lte",
+            "value": -0.1
+          },
+          "label": "Inflación/salarios por debajo del consenso"
+        },
+        {
+          "block": "us",
+          "field": "nfp_surprise_k",
+          "points": 35,
+          "condition": {
+            "op": "lt",
+            "value": -15
+          },
+          "label": "NFP sorpresa < -15k"
+        },
+        {
+          "block": "us",
+          "field": "claims_surprise_k",
+          "points": 35,
+          "condition": {
+            "op": "gte",
+            "value": 15
+          },
+          "label": "Claims sorpresa >= +15k"
+        },
+        {
+          "block": "us",
+          "field": "wti_change_pct",
+          "points": 20,
+          "condition": {
+            "op": "lte",
+            "value": -2.5
+          },
+          "label": "WTI cae <= -2.5% intradía"
+        },
+        {
+          "block": "partners",
+          "field": "taiwan_geopolitical_veto",
+          "points": 15,
+          "condition": {
+            "op": "truthy"
+          },
+          "label": "Tensión geopolítica en Taiwán"
+        },
+        {
+          "block": "partners",
+          "field": "china_ppi_yoy_pct",
+          "points": 15,
+          "condition": {
+            "op": "lte",
+            "value": 0
+          },
+          "label": "PPI chino negativo"
+        },
+        {
+          "block": "partners",
+          "field": "usdchf_change_pct",
+          "points": 15,
+          "condition": {
+            "op": "all",
+            "conditions": [
+              {
+                "op": "lte",
+                "value": -0.4
+              },
+              {
+                "field": "usdjpy_change_pct",
+                "op": "lte",
+                "value": -0.4
+              }
+            ]
+          },
+          "label": "USDCHF y USDJPY caen <= -0.4%"
+        }
       ],
-      "veto_rules":[
-        {"field":"cpi_pce_surprise_pp","condition":{"op":"gte","value":0.1},"label":"Inflación supera consenso en >= 0.1 pp"},
-        {"field":"nfp_surprise_k","condition":{"op":"gte","value":50},"label":"NFP supera consenso en >= 50k"},
-        {"field":"wti_change_pct","condition":{"op":"gte","value":1.5},"label":"WTI sube >= +1.5% intradía"}
+      "veto_rules": [
+        {
+          "field": "cpi_pce_surprise_pp",
+          "condition": {
+            "op": "gte",
+            "value": 0.1
+          },
+          "label": "Inflación supera consenso en >= 0.1 pp"
+        },
+        {
+          "field": "nfp_surprise_k",
+          "condition": {
+            "op": "gte",
+            "value": 50
+          },
+          "label": "NFP supera consenso en >= 50k"
+        },
+        {
+          "field": "wti_change_pct",
+          "condition": {
+            "op": "gte",
+            "value": 1.5
+          },
+          "label": "WTI sube >= +1.5% intradía"
+        }
       ],
-      "microstructure":[{"field":"us10y_change_bps","op":"lte","value":-3,"label":"US10Y cae al menos 3 pb desde 08:25 ET"},{"field":"us30y_change_bps","op":"lte","value":-3,"label":"US30Y cae al menos 3 pb desde 08:25 ET"}]
+      "microstructure": [
+        {
+          "field": "us10y_change_bps",
+          "op": "lte",
+          "value": -3,
+          "label": "US10Y cae al menos 3 pb desde 08:25 ET"
+        },
+        {
+          "field": "us30y_change_bps",
+          "op": "lte",
+          "value": -3,
+          "label": "US30Y cae al menos 3 pb desde 08:25 ET"
+        }
+      ]
     }
   },
   "decision": {
     "tie_break": "QLD gana por prioridad si QLD y TLT >= 60 y no hay señal refugio; TLT recibe la asignación si hay veto Taiwán, USDJPY <= -0.8% o USDCHF <= -0.6%.",
     "refuge_tlt_conditions": [
-      {"field":"taiwan_geopolitical_veto","op":"truthy"},
-      {"field":"usdjpy_change_pct","op":"lte","value":-0.8},
-      {"field":"usdchf_change_pct","op":"lte","value":-0.6}
+      {
+        "field": "taiwan_geopolitical_veto",
+        "op": "truthy"
+      },
+      {
+        "field": "usdjpy_change_pct",
+        "op": "lte",
+        "value": -0.8
+      },
+      {
+        "field": "usdchf_change_pct",
+        "op": "lte",
+        "value": -0.6
+      }
     ]
   },
   "position_management": {
-    "entry_window_standard_et": ["09:30:05", "09:35:00"],
+    "entry_window_standard_et": [
+      "09:30:05",
+      "09:35:00"
+    ],
     "hard_exit_et": "15:52:00",
     "order_type": "limit",
     "opening_range_spread_limit_pct": 0.08,
@@ -196,99 +1118,1321 @@
     "fomc_mode": true
   },
   "sources": {
-    "BLS":{"name":"U.S. Bureau of Labor Statistics","url":"https://www.bls.gov/"},
-    "BEA":{"name":"U.S. Bureau of Economic Analysis","url":"https://www.bea.gov/"},
-    "Census":{"name":"U.S. Census Bureau","url":"https://www.census.gov/"},
-    "EIA":{"name":"U.S. Energy Information Administration","url":"https://www.eia.gov/petroleum/supply/weekly/"},
-    "Fed":{"name":"Federal Reserve","url":"https://www.federalreserve.gov/"},
-    "FRED":{"name":"FRED Federal Reserve Bank of St. Louis","url":"https://fred.stlouisfed.org/"},
-    "FOMC":{"name":"FOMC calendars and statements","url":"https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"},
-    "CME":{"name":"CME FedWatch","url":"https://www.cmegroup.com/markets/interest-rates/cme-fedwatch-tool.html"},
-    "BIS":{"name":"U.S. Bureau of Industry and Security","url":"https://www.bis.gov/"},
-    "USTR":{"name":"Office of the U.S. Trade Representative","url":"https://ustr.gov/"},
-    "CBP":{"name":"U.S. Customs and Border Protection","url":"https://www.cbp.gov/"},
-    "TSMC":{"name":"TSMC Investor Relations","url":"https://investor.tsmc.com/english"},
-    "MOEA":{"name":"Taiwan Ministry of Economic Affairs","url":"https://www.moea.gov.tw/Mns/english/home/English.aspx"},
-    "KCS":{"name":"Korea Customs Service","url":"https://www.customs.go.kr/english/main.do"},
-    "KOSTAT":{"name":"Statistics Korea","url":"https://kostat.go.kr/anse/"},
-    "BoJ":{"name":"Bank of Japan","url":"https://www.boj.or.jp/en/"},
-    "PBoC":{"name":"People's Bank of China","url":"http://www.pbc.gov.cn/en/3688006/index.html"},
-    "NBS":{"name":"National Bureau of Statistics of China","url":"https://www.stats.gov.cn/english/"},
-    "OPEC":{"name":"OPEC news and announcements","url":"https://www.opec.org/press-releases.html"},
-    "CER":{"name":"Canada Energy Regulator","url":"https://www.cer-rec.gc.ca/en/"},
-    "BoC":{"name":"Bank of Canada","url":"https://www.bankofcanada.ca/"},
-    "StatsCan":{"name":"Statistics Canada","url":"https://www.statcan.gc.ca/en/start"},
-    "Banxico":{"name":"Banco de México","url":"https://www.banxico.org.mx/"},
-    "INEGI":{"name":"INEGI México","url":"https://www.inegi.org.mx/"},
-    "BoE":{"name":"Bank of England","url":"https://www.bankofengland.co.uk/"},
-    "ONS":{"name":"UK Office for National Statistics","url":"https://www.ons.gov.uk/"},
-    "SNB":{"name":"Swiss National Bank","url":"https://www.snb.ch/en/"},
-    "FSO":{"name":"Swiss Federal Statistical Office","url":"https://www.bfs.admin.ch/bfs/en/home.html"},
-    "WTO":{"name":"World Trade Organization","url":"https://www.wto.org/"},
-    "Reuters":{"name":"Reuters Markets","url":"https://www.reuters.com/markets/"},
-    "TradingView":{"name":"TradingView Markets","url":"https://www.tradingview.com/markets/"},
-    "FBX":{"name":"Freightos Baltic Index","url":"https://fbx.freightos.com/"},
-    "Investing":{"name":"Investing.com Economic Calendar","url":"https://www.investing.com/economic-calendar/"},
-    "MOFCOM":{"name":"China Ministry of Commerce","url":"https://english.mofcom.gov.cn/"},
-    "METI":{"name":"Japan Ministry of Economy, Trade and Industry","url":"https://www.meti.go.jp/english/"},
-    "MOFJapan":{"name":"Japan Ministry of Finance","url":"https://www.mof.go.jp/english/"},
-    "MOTIE":{"name":"Korea Ministry of Trade, Industry and Energy","url":"https://english.motie.go.kr/"},
-    "SNBStats":{"name":"Swiss Federal Statistical Office CPI","url":"https://www.bfs.admin.ch/bfs/en/home/statistics/prices/consumer-price-index.html"}
+    "BLS": {
+      "name": "U.S. Bureau of Labor Statistics",
+      "url": "https://www.bls.gov/"
+    },
+    "BEA": {
+      "name": "U.S. Bureau of Economic Analysis",
+      "url": "https://www.bea.gov/"
+    },
+    "Census": {
+      "name": "U.S. Census Bureau",
+      "url": "https://www.census.gov/"
+    },
+    "EIA": {
+      "name": "U.S. Energy Information Administration",
+      "url": "https://www.eia.gov/petroleum/supply/weekly/"
+    },
+    "Fed": {
+      "name": "Federal Reserve",
+      "url": "https://www.federalreserve.gov/"
+    },
+    "FRED": {
+      "name": "FRED Federal Reserve Bank of St. Louis",
+      "url": "https://fred.stlouisfed.org/"
+    },
+    "FOMC": {
+      "name": "FOMC calendars and statements",
+      "url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    "CME": {
+      "name": "CME FedWatch",
+      "url": "https://www.cmegroup.com/markets/interest-rates/cme-fedwatch-tool.html"
+    },
+    "BIS": {
+      "name": "U.S. Bureau of Industry and Security",
+      "url": "https://www.bis.gov/"
+    },
+    "USTR": {
+      "name": "Office of the U.S. Trade Representative",
+      "url": "https://ustr.gov/"
+    },
+    "CBP": {
+      "name": "U.S. Customs and Border Protection",
+      "url": "https://www.cbp.gov/"
+    },
+    "TSMC": {
+      "name": "TSMC Investor Relations",
+      "url": "https://investor.tsmc.com/english"
+    },
+    "MOEA": {
+      "name": "Taiwan Ministry of Economic Affairs",
+      "url": "https://www.moea.gov.tw/Mns/english/home/English.aspx"
+    },
+    "KCS": {
+      "name": "Korea Customs Service",
+      "url": "https://www.customs.go.kr/english/main.do"
+    },
+    "KOSTAT": {
+      "name": "Statistics Korea",
+      "url": "https://kostat.go.kr/anse/"
+    },
+    "BoJ": {
+      "name": "Bank of Japan",
+      "url": "https://www.boj.or.jp/en/"
+    },
+    "PBoC": {
+      "name": "People's Bank of China",
+      "url": "http://www.pbc.gov.cn/en/3688006/index.html"
+    },
+    "NBS": {
+      "name": "National Bureau of Statistics of China",
+      "url": "https://www.stats.gov.cn/english/"
+    },
+    "OPEC": {
+      "name": "OPEC news and announcements",
+      "url": "https://www.opec.org/press-releases.html"
+    },
+    "CER": {
+      "name": "Canada Energy Regulator",
+      "url": "https://www.cer-rec.gc.ca/en/"
+    },
+    "BoC": {
+      "name": "Bank of Canada",
+      "url": "https://www.bankofcanada.ca/"
+    },
+    "StatsCan": {
+      "name": "Statistics Canada",
+      "url": "https://www.statcan.gc.ca/en/start"
+    },
+    "Banxico": {
+      "name": "Banco de México",
+      "url": "https://www.banxico.org.mx/"
+    },
+    "INEGI": {
+      "name": "INEGI México",
+      "url": "https://www.inegi.org.mx/"
+    },
+    "BoE": {
+      "name": "Bank of England",
+      "url": "https://www.bankofengland.co.uk/"
+    },
+    "ONS": {
+      "name": "UK Office for National Statistics",
+      "url": "https://www.ons.gov.uk/"
+    },
+    "SNB": {
+      "name": "Swiss National Bank",
+      "url": "https://www.snb.ch/en/"
+    },
+    "FSO": {
+      "name": "Swiss Federal Statistical Office",
+      "url": "https://www.bfs.admin.ch/bfs/en/home.html"
+    },
+    "WTO": {
+      "name": "World Trade Organization",
+      "url": "https://www.wto.org/"
+    },
+    "Reuters": {
+      "name": "Reuters Markets",
+      "url": "https://www.reuters.com/markets/"
+    },
+    "TradingView": {
+      "name": "TradingView Markets",
+      "url": "https://www.tradingview.com/markets/"
+    },
+    "FBX": {
+      "name": "Freightos Baltic Index",
+      "url": "https://fbx.freightos.com/"
+    },
+    "Investing": {
+      "name": "Investing.com Economic Calendar",
+      "url": "https://www.investing.com/economic-calendar/"
+    },
+    "MOFCOM": {
+      "name": "China Ministry of Commerce",
+      "url": "https://english.mofcom.gov.cn/"
+    },
+    "METI": {
+      "name": "Japan Ministry of Economy, Trade and Industry",
+      "url": "https://www.meti.go.jp/english/"
+    },
+    "MOFJapan": {
+      "name": "Japan Ministry of Finance",
+      "url": "https://www.mof.go.jp/english/"
+    },
+    "MOTIE": {
+      "name": "Korea Ministry of Trade, Industry and Energy",
+      "url": "https://english.motie.go.kr/"
+    },
+    "SNBStats": {
+      "name": "Swiss Federal Statistical Office CPI",
+      "url": "https://www.bfs.admin.ch/bfs/en/home/statistics/prices/consumer-price-index.html"
+    }
   },
   "country_library": [
-    {"country":"Estados Unidos","code":"US","blocks":[
-      {"type":"DA ↑","high":[{"title":"Fed expansiva; empleo, salarios, ventas y confianza al alza","detail":"Recortes/liquidez y sorpresas positivas de ingresos o consumo pueden impulsar la demanda de riesgo.","sources":["FOMC","FRED","CME","BLS","Census","BEA","Investing"]}],"context":[{"title":"Importaciones, inversión fija, inventarios y apoyo a exportaciones","detail":"Cambios graduales en PMM, capex, existencias, subvenciones y barreras comerciales.","sources":["BEA","Census","FRED","USTR"]}]},
-      {"type":"DA ↓","high":[{"title":"Fed contractiva, empleo/renta débiles, crédito restringido o dólar fuerte","detail":"NFP/claims negativos, confianza a la baja, HY spreads al alza o endurecimiento súbito del crédito.","sources":["FOMC","Fed","BLS","FRED","Investing","TradingView"]}],"context":[{"title":"Austeridad, menor capex, liquidación de inventarios y mayor fuga a importaciones","detail":"Variables fiscales, de inversión y comercio que suelen desarrollarse gradualmente.","sources":["Census","BEA","FRED","USTR"]}]},
-      {"type":"OA ↑","high":[{"title":"Energía y materias primas más baratas; salarios moderados; rebaja de aranceles","detail":"Caídas de WTI/gas, menores costes laborales o abaratamiento súbito de insumos importados.","sources":["TradingView","EIA","BLS","BEA","USTR","Investing"]}],"context":[{"title":"Productividad, automatización, inversión productiva, subsidios e I+D","detail":"Mejoras tecnológicas y capacidad productiva con efecto de medio/largo plazo.","sources":["BLS","FRED","Census","BEA","Fed"]}]},
-      {"type":"OA ↓","high":[{"title":"Shock energético, aranceles, inflación/costes laborales o ruptura logística","detail":"Subidas de petróleo, restricciones comerciales y disrupciones de suministro encarecen costes.","sources":["TradingView","OPEC","EIA","USTR","BLS","Reuters","FBX"]}],"context":[{"title":"Barreras, retirada de subsidios, descapitalización y productividad estancada","detail":"Presiones estructurales sobre capacidad y costes a medio/largo plazo.","sources":["USTR","Census","Fed","BLS","WTO"]}]}
-    ]},
-    {"country":"Canadá","code":"CA","blocks":[
-      {"type":"DA ↑","high":[{"title":"BoC expansivo; renta, empleo, ventas y confianza al alza","detail":"Impulso de crédito y consumo canadiense con transmisión a importaciones estadounidenses.","sources":["BoC","StatsCan","Investing"]}],"context":[{"title":"PMM, capex energético/industrial, inventarios y apoyo exportador","detail":"Cambios lentos en inversión fija, existencias y competitividad comercial.","sources":["StatsCan","CER","WTO"]}]},
-      {"type":"DA ↓","high":[{"title":"BoC restrictivo, pérdida de renta/confianza, crédito tenso o CAD débil","detail":"El encarecimiento de financiación y las importaciones puede enfriar demanda regional.","sources":["BoC","StatsCan","TradingView"]}],"context":[{"title":"Austeridad, menor inversión, liquidación de inventarios y fricciones comerciales","detail":"Factores de arrastre gradual de la demanda.","sources":["StatsCan","WTO"]}]},
-      {"type":"OA ↑","high":[{"title":"Petróleo/gas más baratos, moderación salarial y alivio arancelario T-MEC","detail":"Menores costes energéticos y de insumos para las cadenas de suministro norteamericanas.","sources":["CER","EIA","TradingView","StatsCan","USTR","Reuters"]}],"context":[{"title":"Productividad, nuevos oleoductos, incentivos y simplificación de barreras","detail":"Expansión gradual de capacidad energética e industrial.","sources":["StatsCan","CER","WTO"]}]},
-      {"type":"OA ↓","high":[{"title":"Alza energética/cortes de oleoductos, aranceles, inflación o huelgas logísticas","detail":"Shock de oferta con transmisión directa a crudo y costes industriales.","sources":["CER","EIA","TradingView","USTR","Reuters","FBX"]}],"context":[{"title":"Barreras, retirada de ayudas, descapitalización y baja productividad","detail":"Restricciones estructurales de capacidad y coste.","sources":["StatsCan","CER","WTO"]}]}
-    ]},
-    {"country":"México","code":"MX","blocks":[
-      {"type":"DA ↑","high":[{"title":"Banxico expansivo; salarios, empleo, remesas, ventas y confianza al alza","detail":"Mejora del consumo mexicano y potencial de importaciones desde EE. UU.","sources":["Banxico","INEGI","Investing"]}],"context":[{"title":"Nearshoring, capital fijo, inventarios y política exportadora","detail":"Impulso industrial que tarda en reflejarse plenamente en datos agregados.","sources":["INEGI","WTO"]}]},
-      {"type":"DA ↓","high":[{"title":"Banxico restrictivo, renta/remesas débiles, crédito tenso o MXN depreciado","detail":"Debilidad de consumo y mayor coste de importaciones denominadas en dólares.","sources":["Banxico","INEGI","TradingView"]}],"context":[{"title":"Austeridad, pausa en nearshoring, desinversión y barreras comerciales","detail":"Frenos graduales a la demanda e inversión.","sources":["INEGI","WTO"]}]},
-      {"type":"OA ↑","high":[{"title":"Energía/materias primas baratas, moderación laboral y alivio arancelario T-MEC","detail":"Reducción de costes para autopartes, electrónica y manufactura regional.","sources":["TradingView","EIA","INEGI","USTR","Reuters"]}],"context":[{"title":"Productividad, parques industriales, incentivos IMMEX e I+D","detail":"Mejoras estructurales de productividad y capacidad.","sources":["INEGI","Banxico"]}]},
-      {"type":"OA ↓","high":[{"title":"Energía cara, aranceles, inflación/costes laborales y retrasos fronterizos","detail":"Disrupciones de transporte o aduanas que encarecen cadenas norteamericanas.","sources":["TradingView","EIA","USTR","INEGI","CBP","FBX","Reuters"]}],"context":[{"title":"Barreras, retirada de subsidios, límites energéticos/hídricos y baja productividad","detail":"Restricciones de capacidad a medio plazo.","sources":["INEGI","Banxico","WTO"]}]}
-    ]},
-    {"country":"China","code":"CN","blocks":[
-      {"type":"DA ↑","high":[{"title":"PBoC expansivo, estímulo fiscal, ventas/empleo y PMI al alza","detail":"Mayor demanda de materias primas y energía; observar estímulos y crédito.","sources":["PBoC","NBS","MOFCOM","Reuters","Investing"]}],"context":[{"title":"Importaciones, inversión fija, inventarios, exportaciones subvencionadas","detail":"Capex e incentivos que evolucionan durante varios trimestres.","sources":["NBS","MOFCOM","WTO"]}]},
-      {"type":"DA ↓","high":[{"title":"Retirada de estímulos, crisis inmobiliaria, PMI débil, crédito tenso o yuan débil","detail":"Puede debilitar demanda global de petróleo y exportaciones.","sources":["PBoC","NBS","TradingView","Reuters"]}],"context":[{"title":"Consolidación fiscal local, pausa de inversión, inventarios y trabas comerciales","detail":"Frenos graduales a actividad y demanda externa.","sources":["NBS","MOFCOM","WTO"]}]},
-      {"type":"OA ↑","high":[{"title":"PPI/energía más bajos, salarios moderados y tregua arancelaria","detail":"Desinflación exportada y reducción del coste de manufacturas.","sources":["NBS","TradingView","USTR","MOFCOM","Investing"]}],"context":[{"title":"Automatización, nueva capacidad, subsidios industriales e I+D","detail":"Capacidad manufacturera de medio/largo plazo.","sources":["NBS","MOFCOM"]}]},
-      {"type":"OA ↓","high":[{"title":"Materias primas caras, aranceles/restricciones a chips, inflación y puertos bloqueados","detail":"Aumento inmediato de costes o cortes de suministro global.","sources":["TradingView","OPEC","USTR","BIS","MOFCOM","Reuters","FBX"]}],"context":[{"title":"Controles de exportación, retirada de ayudas, deslocalización y demografía","detail":"Presiones estructurales sobre costes y capacidad.","sources":["MOFCOM","NBS","WTO"]}]}
-    ]},
-    {"country":"Taiwán","code":"TW","blocks":[
-      {"type":"DA ↑","high":[{"title":"CBC expansivo; pedidos de exportación, empleo y PMI al alza","detail":"Los pedidos de chips actúan como indicador temprano del ciclo tecnológico.","sources":["MOEA","TSMC","Investing"]}],"context":[{"title":"Capex de fabs, inventarios, productividad y programas de exportación","detail":"Expansión de semiconductores con plazos de inversión largos.","sources":["TSMC","MOEA","WTO"]}]},
-      {"type":"DA ↓","high":[{"title":"CBC restrictivo, caída de export orders/PMI o depreciación TWD","detail":"Debilidad de pedidos tecnológicos y presión sobre importaciones energéticas.","sources":["MOEA","TradingView","Investing"]}],"context":[{"title":"Pausa en CapEx, liquidación de inventarios y barreras externas","detail":"Normalización gradual del ciclo de chips.","sources":["TSMC","MOEA","WTO"]}]},
-      {"type":"OA ↑","high":[{"title":"Más capacidad de chips/IA, energía barata, moderación laboral y alivio arancelario","detail":"Menos cuellos de botella tecnológicos y menores costes eléctricos.","sources":["TSMC","MOEA","TradingView","USTR","Reuters"]}],"context":[{"title":"Nuevos nodos, inversión productiva, subsidios e incentivos de I+D","detail":"Aumentos de productividad y capacidad de largo plazo.","sources":["TSMC","MOEA"]}]},
-      {"type":"OA ↓","high":[{"title":"Tensión Estrecho de Taiwán, aranceles a chips, desastre/cortes eléctricos o fletes caros","detail":"Riesgo de interrupción de suministro global de semiconductores.","sources":["Reuters","USTR","BIS","MOEA","FBX"]}],"context":[{"title":"Escasez de agua/energía/talento, tarifas y barreras técnicas","detail":"Cuellos de botella estructurales para ampliar fabs.","sources":["MOEA","WTO"]}]}
-    ]},
-    {"country":"Reino Unido","code":"GB","blocks":[
-      {"type":"DA ↑","high":[{"title":"BoE expansivo; renta, empleo, ventas, confianza y PMI al alza","detail":"Mejora del crédito doméstico y de la demanda de bienes/servicios estadounidenses.","sources":["BoE","ONS","Investing"]}],"context":[{"title":"Comercio, inversión fija, inventarios y financiación exportadora","detail":"Cambios graduales en estructura comercial y capex.","sources":["ONS","WTO"]}]},
-      {"type":"DA ↓","high":[{"title":"BoE hawkish/QT, renta débil, confianza/PMI a la baja o GBP débil","detail":"Endurecimiento financiero y caída del poder adquisitivo.","sources":["BoE","ONS","TradingView"]}],"context":[{"title":"Austeridad, menor inversión, liquidación de stocks y fricciones post-Brexit","detail":"Arrastre gradual de la demanda interna y exterior.","sources":["ONS","WTO"]}]},
-      {"type":"OA ↑","high":[{"title":"Gas/WTI/electricidad baratos, salarios moderados y alivio comercial","detail":"Menores costes de producción, logística y bienes importados.","sources":["TradingView","ONS","USTR","Reuters"]}],"context":[{"title":"Productividad, renovables, inversión industrial, subsidios e I+D","detail":"Mejora gradual de capacidad y eficiencia.","sources":["ONS","BoE"]}]},
-      {"type":"OA ↓","high":[{"title":"Energía cara, aranceles, inflación/costes laborales y disrupción logística","detail":"Subida de costes y retrasos en puertos o transporte.","sources":["TradingView","USTR","ONS","FBX","Reuters"]}],"context":[{"title":"Fricciones aduaneras, retirada de ayudas, capital envejecido y baja productividad","detail":"Factores de oferta persistentes.","sources":["ONS","WTO"]}]}
-    ]},
-    {"country":"Suiza","code":"CH","blocks":[
-      {"type":"DA ↑","high":[{"title":"SNB expansivo; renta, empleo, ventas y confianza al alza","detail":"Política monetaria más suave y demanda interna firme.","sources":["SNB","FSO","Investing"]}],"context":[{"title":"Comercio, capex, inventarios y apoyo exportador","detail":"Cambios lentos en inversión y composición del gasto.","sources":["FSO","WTO"]}]},
-      {"type":"DA ↓","high":[{"title":"SNB hawkish, CHF refugio fuerte, renta/confianza débil o crédito restringido","detail":"Apreciación del franco y endurecimiento de financiación presionan actividad.","sources":["SNB","FSO","TradingView"]}],"context":[{"title":"Freno fiscal, menor inversión, stocks y barreras comerciales","detail":"Debilidad gradual de consumo e inversión.","sources":["FSO","WTO"]}]},
-      {"type":"OA ↑","high":[{"title":"Gas/petróleo/electricidad baratos, PPI/salarios moderados y rebajas arancelarias","detail":"Menores costes de energía e insumos industriales.","sources":["TradingView","FSO","USTR","Reuters"]}],"context":[{"title":"Productividad, plantas, incentivos I+D y simplificación aduanera","detail":"Mejoras estructurales de capacidad.","sources":["FSO","SNB","WTO"]}]},
-      {"type":"OA ↓","high":[{"title":"Energía cara, aranceles, inflación/costes laborales y bloqueos logísticos","detail":"Presiones de costes y retrasos en rutas europeas.","sources":["TradingView","USTR","FSO","FBX","Reuters"]}],"context":[{"title":"Barreras regulatorias, retirada de subsidios, descapitalización y escasez de talento","detail":"Presiones persistentes sobre productividad y capacidad.","sources":["FSO","WTO"]}]}
-    ]},
-    {"country":"Japón","code":"JP","blocks":[
-      {"type":"DA ↑","high":[{"title":"BoJ acomodaticio, estímulo fiscal, Shunto/empleo/ventas y Tankan al alza","detail":"Liquidez global y carry trade pueden apoyar activos de riesgo.","sources":["BoJ","MOFJapan","METI","Investing"]}],"context":[{"title":"PMM, inversión en semiconductores, inventarios y apoyo exportador","detail":"Capex industrial y comercio con efecto gradual.","sources":["METI","MOFJapan","WTO"]}]},
-      {"type":"DA ↓","high":[{"title":"Subida sorpresa BoJ, yen fuerte, renta/consumo débiles o crédito tenso","detail":"Desarme del carry trade puede elevar volatilidad global.","sources":["BoJ","TradingView","Investing"]}],"context":[{"title":"Consolidación fiscal, menor capex, inventarios y barreras externas","detail":"Frenos graduales a actividad y comercio.","sources":["MOFJapan","METI","WTO"]}]},
-      {"type":"OA ↑","high":[{"title":"Petróleo/GNL/carbón baratos, moderación salarial y alivio arancelario","detail":"Reducción importante de costes energéticos de una economía importadora.","sources":["TradingView","BoJ","METI","USTR"]}],"context":[{"title":"Robótica, nuevas fabs, energía nuclear y subsidios de I+D","detail":"Aumento gradual de productividad y capacidad.","sources":["METI","MOFJapan"]}]},
-      {"type":"OA ↓","high":[{"title":"Energía cara, aranceles, inflación/costes y desastres o bloqueos marítimos","detail":"Shock de suministro para industria y energía importada.","sources":["TradingView","OPEC","USTR","METI","FBX","Reuters"]}],"context":[{"title":"Controles, retirada de ayudas, infraestructura envejecida y demografía","detail":"Restricciones estructurales de capacidad y mano de obra.","sources":["METI","MOFJapan"]}]}
-    ]},
-    {"country":"Corea del Sur","code":"KR","blocks":[
-      {"type":"DA ↑","high":[{"title":"BoK expansivo; exportaciones de chips, renta, ventas y PMI al alza","detail":"Datos tempranos de aduanas sirven de termómetro del ciclo tecnológico.","sources":["KCS","KOSTAT","MOTIE","Investing"]}],"context":[{"title":"Capex HBM/DRAM, inventarios y política de exportaciones","detail":"Expansión de capacidad y competitividad a varios trimestres.","sources":["KOSTAT","MOTIE","WTO"]}]},
-      {"type":"DA ↓","high":[{"title":"BoK hawkish, caída de exportaciones/PMI, crédito tenso o KRW débil","detail":"Debilidad tecnológica y encarecimiento de energía importada.","sources":["KCS","KOSTAT","TradingView"]}],"context":[{"title":"Freno fiscal, pausa en capex, liquidación de inventarios y barreras externas","detail":"Debilitamiento gradual de la demanda y la inversión.","sources":["KOSTAT","MOTIE","WTO"]}]},
-      {"type":"OA ↑","high":[{"title":"Más capacidad HBM/DRAM, energía barata, salarios moderados y alivio arancelario","detail":"Menos cuellos de botella de chips, baterías y servidores.","sources":["MOTIE","KOSTAT","TradingView","USTR","Reuters"]}],"context":[{"title":"Productividad, megaclusters, subsidios e incentivos de I+D","detail":"Aumento gradual de capacidad manufacturera.","sources":["MOTIE","KOSTAT"]}]},
-      {"type":"OA ↓","high":[{"title":"Energía cara, aranceles/restricciones a chips, inflación y puertos o rutas interrumpidos","detail":"Disrupción de exportaciones tecnológicas y costes de importación.","sources":["TradingView","OPEC","USTR","BIS","MOTIE","FBX","Reuters"]}],"context":[{"title":"Controles de insumos, tarifas eléctricas, plantas envejecidas y envejecimiento demográfico","detail":"Restricciones estructurales de capacidad y empleo.","sources":["KOSTAT","MOFCOM","WTO"]}]}
-    ]}
-  ]
+    {
+      "country": "Estados Unidos",
+      "code": "US",
+      "blocks": [
+        {
+          "type": "DA ↑",
+          "high": [
+            {
+              "title": "Fed expansiva; empleo, salarios, ventas y confianza al alza",
+              "detail": "Recortes/liquidez y sorpresas positivas de ingresos o consumo pueden impulsar la demanda de riesgo.",
+              "sources": [
+                "FOMC",
+                "FRED",
+                "CME",
+                "BLS",
+                "Census",
+                "BEA",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Importaciones, inversión fija, inventarios y apoyo a exportaciones",
+              "detail": "Cambios graduales en PMM, capex, existencias, subvenciones y barreras comerciales.",
+              "sources": [
+                "BEA",
+                "Census",
+                "FRED",
+                "USTR"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "DA ↓",
+          "high": [
+            {
+              "title": "Fed contractiva, empleo/renta débiles, crédito restringido o dólar fuerte",
+              "detail": "NFP/claims negativos, confianza a la baja, HY spreads al alza o endurecimiento súbito del crédito.",
+              "sources": [
+                "FOMC",
+                "Fed",
+                "BLS",
+                "FRED",
+                "Investing",
+                "TradingView"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Austeridad, menor capex, liquidación de inventarios y mayor fuga a importaciones",
+              "detail": "Variables fiscales, de inversión y comercio que suelen desarrollarse gradualmente.",
+              "sources": [
+                "Census",
+                "BEA",
+                "FRED",
+                "USTR"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↑",
+          "high": [
+            {
+              "title": "Energía y materias primas más baratas; salarios moderados; rebaja de aranceles",
+              "detail": "Caídas de WTI/gas, menores costes laborales o abaratamiento súbito de insumos importados.",
+              "sources": [
+                "TradingView",
+                "EIA",
+                "BLS",
+                "BEA",
+                "USTR",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Productividad, automatización, inversión productiva, subsidios e I+D",
+              "detail": "Mejoras tecnológicas y capacidad productiva con efecto de medio/largo plazo.",
+              "sources": [
+                "BLS",
+                "FRED",
+                "Census",
+                "BEA",
+                "Fed"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↓",
+          "high": [
+            {
+              "title": "Shock energético, aranceles, inflación/costes laborales o ruptura logística",
+              "detail": "Subidas de petróleo, restricciones comerciales y disrupciones de suministro encarecen costes.",
+              "sources": [
+                "TradingView",
+                "OPEC",
+                "EIA",
+                "USTR",
+                "BLS",
+                "Reuters",
+                "FBX"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Barreras, retirada de subsidios, descapitalización y productividad estancada",
+              "detail": "Presiones estructurales sobre capacidad y costes a medio/largo plazo.",
+              "sources": [
+                "USTR",
+                "Census",
+                "Fed",
+                "BLS",
+                "WTO"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "country": "Canadá",
+      "code": "CA",
+      "blocks": [
+        {
+          "type": "DA ↑",
+          "high": [
+            {
+              "title": "BoC expansivo; renta, empleo, ventas y confianza al alza",
+              "detail": "Impulso de crédito y consumo canadiense con transmisión a importaciones estadounidenses.",
+              "sources": [
+                "BoC",
+                "StatsCan",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "PMM, capex energético/industrial, inventarios y apoyo exportador",
+              "detail": "Cambios lentos en inversión fija, existencias y competitividad comercial.",
+              "sources": [
+                "StatsCan",
+                "CER",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "DA ↓",
+          "high": [
+            {
+              "title": "BoC restrictivo, pérdida de renta/confianza, crédito tenso o CAD débil",
+              "detail": "El encarecimiento de financiación y las importaciones puede enfriar demanda regional.",
+              "sources": [
+                "BoC",
+                "StatsCan",
+                "TradingView"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Austeridad, menor inversión, liquidación de inventarios y fricciones comerciales",
+              "detail": "Factores de arrastre gradual de la demanda.",
+              "sources": [
+                "StatsCan",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↑",
+          "high": [
+            {
+              "title": "Petróleo/gas más baratos, moderación salarial y alivio arancelario T-MEC",
+              "detail": "Menores costes energéticos y de insumos para las cadenas de suministro norteamericanas.",
+              "sources": [
+                "CER",
+                "EIA",
+                "TradingView",
+                "StatsCan",
+                "USTR",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Productividad, nuevos oleoductos, incentivos y simplificación de barreras",
+              "detail": "Expansión gradual de capacidad energética e industrial.",
+              "sources": [
+                "StatsCan",
+                "CER",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↓",
+          "high": [
+            {
+              "title": "Alza energética/cortes de oleoductos, aranceles, inflación o huelgas logísticas",
+              "detail": "Shock de oferta con transmisión directa a crudo y costes industriales.",
+              "sources": [
+                "CER",
+                "EIA",
+                "TradingView",
+                "USTR",
+                "Reuters",
+                "FBX"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Barreras, retirada de ayudas, descapitalización y baja productividad",
+              "detail": "Restricciones estructurales de capacidad y coste.",
+              "sources": [
+                "StatsCan",
+                "CER",
+                "WTO"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "country": "México",
+      "code": "MX",
+      "blocks": [
+        {
+          "type": "DA ↑",
+          "high": [
+            {
+              "title": "Banxico expansivo; salarios, empleo, remesas, ventas y confianza al alza",
+              "detail": "Mejora del consumo mexicano y potencial de importaciones desde EE. UU.",
+              "sources": [
+                "Banxico",
+                "INEGI",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Nearshoring, capital fijo, inventarios y política exportadora",
+              "detail": "Impulso industrial que tarda en reflejarse plenamente en datos agregados.",
+              "sources": [
+                "INEGI",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "DA ↓",
+          "high": [
+            {
+              "title": "Banxico restrictivo, renta/remesas débiles, crédito tenso o MXN depreciado",
+              "detail": "Debilidad de consumo y mayor coste de importaciones denominadas en dólares.",
+              "sources": [
+                "Banxico",
+                "INEGI",
+                "TradingView"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Austeridad, pausa en nearshoring, desinversión y barreras comerciales",
+              "detail": "Frenos graduales a la demanda e inversión.",
+              "sources": [
+                "INEGI",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↑",
+          "high": [
+            {
+              "title": "Energía/materias primas baratas, moderación laboral y alivio arancelario T-MEC",
+              "detail": "Reducción de costes para autopartes, electrónica y manufactura regional.",
+              "sources": [
+                "TradingView",
+                "EIA",
+                "INEGI",
+                "USTR",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Productividad, parques industriales, incentivos IMMEX e I+D",
+              "detail": "Mejoras estructurales de productividad y capacidad.",
+              "sources": [
+                "INEGI",
+                "Banxico"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↓",
+          "high": [
+            {
+              "title": "Energía cara, aranceles, inflación/costes laborales y retrasos fronterizos",
+              "detail": "Disrupciones de transporte o aduanas que encarecen cadenas norteamericanas.",
+              "sources": [
+                "TradingView",
+                "EIA",
+                "USTR",
+                "INEGI",
+                "CBP",
+                "FBX",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Barreras, retirada de subsidios, límites energéticos/hídricos y baja productividad",
+              "detail": "Restricciones de capacidad a medio plazo.",
+              "sources": [
+                "INEGI",
+                "Banxico",
+                "WTO"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "country": "China",
+      "code": "CN",
+      "blocks": [
+        {
+          "type": "DA ↑",
+          "high": [
+            {
+              "title": "PBoC expansivo, estímulo fiscal, ventas/empleo y PMI al alza",
+              "detail": "Mayor demanda de materias primas y energía; observar estímulos y crédito.",
+              "sources": [
+                "PBoC",
+                "NBS",
+                "MOFCOM",
+                "Reuters",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Importaciones, inversión fija, inventarios, exportaciones subvencionadas",
+              "detail": "Capex e incentivos que evolucionan durante varios trimestres.",
+              "sources": [
+                "NBS",
+                "MOFCOM",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "DA ↓",
+          "high": [
+            {
+              "title": "Retirada de estímulos, crisis inmobiliaria, PMI débil, crédito tenso o yuan débil",
+              "detail": "Puede debilitar demanda global de petróleo y exportaciones.",
+              "sources": [
+                "PBoC",
+                "NBS",
+                "TradingView",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Consolidación fiscal local, pausa de inversión, inventarios y trabas comerciales",
+              "detail": "Frenos graduales a actividad y demanda externa.",
+              "sources": [
+                "NBS",
+                "MOFCOM",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↑",
+          "high": [
+            {
+              "title": "PPI/energía más bajos, salarios moderados y tregua arancelaria",
+              "detail": "Desinflación exportada y reducción del coste de manufacturas.",
+              "sources": [
+                "NBS",
+                "TradingView",
+                "USTR",
+                "MOFCOM",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Automatización, nueva capacidad, subsidios industriales e I+D",
+              "detail": "Capacidad manufacturera de medio/largo plazo.",
+              "sources": [
+                "NBS",
+                "MOFCOM"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↓",
+          "high": [
+            {
+              "title": "Materias primas caras, aranceles/restricciones a chips, inflación y puertos bloqueados",
+              "detail": "Aumento inmediato de costes o cortes de suministro global.",
+              "sources": [
+                "TradingView",
+                "OPEC",
+                "USTR",
+                "BIS",
+                "MOFCOM",
+                "Reuters",
+                "FBX"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Controles de exportación, retirada de ayudas, deslocalización y demografía",
+              "detail": "Presiones estructurales sobre costes y capacidad.",
+              "sources": [
+                "MOFCOM",
+                "NBS",
+                "WTO"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "country": "Taiwán",
+      "code": "TW",
+      "blocks": [
+        {
+          "type": "DA ↑",
+          "high": [
+            {
+              "title": "CBC expansivo; pedidos de exportación, empleo y PMI al alza",
+              "detail": "Los pedidos de chips actúan como indicador temprano del ciclo tecnológico.",
+              "sources": [
+                "MOEA",
+                "TSMC",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Capex de fabs, inventarios, productividad y programas de exportación",
+              "detail": "Expansión de semiconductores con plazos de inversión largos.",
+              "sources": [
+                "TSMC",
+                "MOEA",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "DA ↓",
+          "high": [
+            {
+              "title": "CBC restrictivo, caída de export orders/PMI o depreciación TWD",
+              "detail": "Debilidad de pedidos tecnológicos y presión sobre importaciones energéticas.",
+              "sources": [
+                "MOEA",
+                "TradingView",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Pausa en CapEx, liquidación de inventarios y barreras externas",
+              "detail": "Normalización gradual del ciclo de chips.",
+              "sources": [
+                "TSMC",
+                "MOEA",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↑",
+          "high": [
+            {
+              "title": "Más capacidad de chips/IA, energía barata, moderación laboral y alivio arancelario",
+              "detail": "Menos cuellos de botella tecnológicos y menores costes eléctricos.",
+              "sources": [
+                "TSMC",
+                "MOEA",
+                "TradingView",
+                "USTR",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Nuevos nodos, inversión productiva, subsidios e incentivos de I+D",
+              "detail": "Aumentos de productividad y capacidad de largo plazo.",
+              "sources": [
+                "TSMC",
+                "MOEA"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↓",
+          "high": [
+            {
+              "title": "Tensión Estrecho de Taiwán, aranceles a chips, desastre/cortes eléctricos o fletes caros",
+              "detail": "Riesgo de interrupción de suministro global de semiconductores.",
+              "sources": [
+                "Reuters",
+                "USTR",
+                "BIS",
+                "MOEA",
+                "FBX"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Escasez de agua/energía/talento, tarifas y barreras técnicas",
+              "detail": "Cuellos de botella estructurales para ampliar fabs.",
+              "sources": [
+                "MOEA",
+                "WTO"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "country": "Reino Unido",
+      "code": "GB",
+      "blocks": [
+        {
+          "type": "DA ↑",
+          "high": [
+            {
+              "title": "BoE expansivo; renta, empleo, ventas, confianza y PMI al alza",
+              "detail": "Mejora del crédito doméstico y de la demanda de bienes/servicios estadounidenses.",
+              "sources": [
+                "BoE",
+                "ONS",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Comercio, inversión fija, inventarios y financiación exportadora",
+              "detail": "Cambios graduales en estructura comercial y capex.",
+              "sources": [
+                "ONS",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "DA ↓",
+          "high": [
+            {
+              "title": "BoE hawkish/QT, renta débil, confianza/PMI a la baja o GBP débil",
+              "detail": "Endurecimiento financiero y caída del poder adquisitivo.",
+              "sources": [
+                "BoE",
+                "ONS",
+                "TradingView"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Austeridad, menor inversión, liquidación de stocks y fricciones post-Brexit",
+              "detail": "Arrastre gradual de la demanda interna y exterior.",
+              "sources": [
+                "ONS",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↑",
+          "high": [
+            {
+              "title": "Gas/WTI/electricidad baratos, salarios moderados y alivio comercial",
+              "detail": "Menores costes de producción, logística y bienes importados.",
+              "sources": [
+                "TradingView",
+                "ONS",
+                "USTR",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Productividad, renovables, inversión industrial, subsidios e I+D",
+              "detail": "Mejora gradual de capacidad y eficiencia.",
+              "sources": [
+                "ONS",
+                "BoE"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↓",
+          "high": [
+            {
+              "title": "Energía cara, aranceles, inflación/costes laborales y disrupción logística",
+              "detail": "Subida de costes y retrasos en puertos o transporte.",
+              "sources": [
+                "TradingView",
+                "USTR",
+                "ONS",
+                "FBX",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Fricciones aduaneras, retirada de ayudas, capital envejecido y baja productividad",
+              "detail": "Factores de oferta persistentes.",
+              "sources": [
+                "ONS",
+                "WTO"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "country": "Suiza",
+      "code": "CH",
+      "blocks": [
+        {
+          "type": "DA ↑",
+          "high": [
+            {
+              "title": "SNB expansivo; renta, empleo, ventas y confianza al alza",
+              "detail": "Política monetaria más suave y demanda interna firme.",
+              "sources": [
+                "SNB",
+                "FSO",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Comercio, capex, inventarios y apoyo exportador",
+              "detail": "Cambios lentos en inversión y composición del gasto.",
+              "sources": [
+                "FSO",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "DA ↓",
+          "high": [
+            {
+              "title": "SNB hawkish, CHF refugio fuerte, renta/confianza débil o crédito restringido",
+              "detail": "Apreciación del franco y endurecimiento de financiación presionan actividad.",
+              "sources": [
+                "SNB",
+                "FSO",
+                "TradingView"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Freno fiscal, menor inversión, stocks y barreras comerciales",
+              "detail": "Debilidad gradual de consumo e inversión.",
+              "sources": [
+                "FSO",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↑",
+          "high": [
+            {
+              "title": "Gas/petróleo/electricidad baratos, PPI/salarios moderados y rebajas arancelarias",
+              "detail": "Menores costes de energía e insumos industriales.",
+              "sources": [
+                "TradingView",
+                "FSO",
+                "USTR",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Productividad, plantas, incentivos I+D y simplificación aduanera",
+              "detail": "Mejoras estructurales de capacidad.",
+              "sources": [
+                "FSO",
+                "SNB",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↓",
+          "high": [
+            {
+              "title": "Energía cara, aranceles, inflación/costes laborales y bloqueos logísticos",
+              "detail": "Presiones de costes y retrasos en rutas europeas.",
+              "sources": [
+                "TradingView",
+                "USTR",
+                "FSO",
+                "FBX",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Barreras regulatorias, retirada de subsidios, descapitalización y escasez de talento",
+              "detail": "Presiones persistentes sobre productividad y capacidad.",
+              "sources": [
+                "FSO",
+                "WTO"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "country": "Japón",
+      "code": "JP",
+      "blocks": [
+        {
+          "type": "DA ↑",
+          "high": [
+            {
+              "title": "BoJ acomodaticio, estímulo fiscal, Shunto/empleo/ventas y Tankan al alza",
+              "detail": "Liquidez global y carry trade pueden apoyar activos de riesgo.",
+              "sources": [
+                "BoJ",
+                "MOFJapan",
+                "METI",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "PMM, inversión en semiconductores, inventarios y apoyo exportador",
+              "detail": "Capex industrial y comercio con efecto gradual.",
+              "sources": [
+                "METI",
+                "MOFJapan",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "DA ↓",
+          "high": [
+            {
+              "title": "Subida sorpresa BoJ, yen fuerte, renta/consumo débiles o crédito tenso",
+              "detail": "Desarme del carry trade puede elevar volatilidad global.",
+              "sources": [
+                "BoJ",
+                "TradingView",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Consolidación fiscal, menor capex, inventarios y barreras externas",
+              "detail": "Frenos graduales a actividad y comercio.",
+              "sources": [
+                "MOFJapan",
+                "METI",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↑",
+          "high": [
+            {
+              "title": "Petróleo/GNL/carbón baratos, moderación salarial y alivio arancelario",
+              "detail": "Reducción importante de costes energéticos de una economía importadora.",
+              "sources": [
+                "TradingView",
+                "BoJ",
+                "METI",
+                "USTR"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Robótica, nuevas fabs, energía nuclear y subsidios de I+D",
+              "detail": "Aumento gradual de productividad y capacidad.",
+              "sources": [
+                "METI",
+                "MOFJapan"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↓",
+          "high": [
+            {
+              "title": "Energía cara, aranceles, inflación/costes y desastres o bloqueos marítimos",
+              "detail": "Shock de suministro para industria y energía importada.",
+              "sources": [
+                "TradingView",
+                "OPEC",
+                "USTR",
+                "METI",
+                "FBX",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Controles, retirada de ayudas, infraestructura envejecida y demografía",
+              "detail": "Restricciones estructurales de capacidad y mano de obra.",
+              "sources": [
+                "METI",
+                "MOFJapan"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "country": "Corea del Sur",
+      "code": "KR",
+      "blocks": [
+        {
+          "type": "DA ↑",
+          "high": [
+            {
+              "title": "BoK expansivo; exportaciones de chips, renta, ventas y PMI al alza",
+              "detail": "Datos tempranos de aduanas sirven de termómetro del ciclo tecnológico.",
+              "sources": [
+                "KCS",
+                "KOSTAT",
+                "MOTIE",
+                "Investing"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Capex HBM/DRAM, inventarios y política de exportaciones",
+              "detail": "Expansión de capacidad y competitividad a varios trimestres.",
+              "sources": [
+                "KOSTAT",
+                "MOTIE",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "DA ↓",
+          "high": [
+            {
+              "title": "BoK hawkish, caída de exportaciones/PMI, crédito tenso o KRW débil",
+              "detail": "Debilidad tecnológica y encarecimiento de energía importada.",
+              "sources": [
+                "KCS",
+                "KOSTAT",
+                "TradingView"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Freno fiscal, pausa en capex, liquidación de inventarios y barreras externas",
+              "detail": "Debilitamiento gradual de la demanda y la inversión.",
+              "sources": [
+                "KOSTAT",
+                "MOTIE",
+                "WTO"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↑",
+          "high": [
+            {
+              "title": "Más capacidad HBM/DRAM, energía barata, salarios moderados y alivio arancelario",
+              "detail": "Menos cuellos de botella de chips, baterías y servidores.",
+              "sources": [
+                "MOTIE",
+                "KOSTAT",
+                "TradingView",
+                "USTR",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Productividad, megaclusters, subsidios e incentivos de I+D",
+              "detail": "Aumento gradual de capacidad manufacturera.",
+              "sources": [
+                "MOTIE",
+                "KOSTAT"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "OA ↓",
+          "high": [
+            {
+              "title": "Energía cara, aranceles/restricciones a chips, inflación y puertos o rutas interrumpidos",
+              "detail": "Disrupción de exportaciones tecnológicas y costes de importación.",
+              "sources": [
+                "TradingView",
+                "OPEC",
+                "USTR",
+                "BIS",
+                "MOTIE",
+                "FBX",
+                "Reuters"
+              ]
+            }
+          ],
+          "context": [
+            {
+              "title": "Controles de insumos, tarifas eléctricas, plantas envejecidas y envejecimiento demográfico",
+              "detail": "Restricciones estructurales de capacidad y empleo.",
+              "sources": [
+                "KOSTAT",
+                "MOFCOM",
+                "WTO"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "document_urls": [
+    "http://english.mofcom.gov.cn/",
+    "http://www.pbc.gov.cn/en/",
+    "http://www.sca.isr.umich.edu/",
+    "https://aiindex.stanford.edu/",
+    "https://bwt.cbp.gov/",
+    "https://eng.dgbas.gov.tw/",
+    "https://english.moef.go.kr/",
+    "https://english.motie.go.kr/",
+    "https://es.investing.com/economic-calendar/",
+    "https://es.tradingview.com/economic-calendar/",
+    "https://es.tradingview.com/symbols/GBPUSD/",
+    "https://es.tradingview.com/symbols/NYMEX-CL1!/",
+    "https://es.tradingview.com/symbols/TVC-DXY/",
+    "https://es.tradingview.com/symbols/USDCAD/",
+    "https://es.tradingview.com/symbols/USDCHF/",
+    "https://es.tradingview.com/symbols/USDCNH/",
+    "https://es.tradingview.com/symbols/USDJPY/",
+    "https://es.tradingview.com/symbols/USDKRW/",
+    "https://es.tradingview.com/symbols/USDMXN/",
+    "https://es.tradingview.com/symbols/USDTWD/",
+    "https://es.tradingview.com/symbols/USOIL/",
+    "https://fbx.freightos.com/",
+    "https://fiscaldata.treasury.gov/datasets/monthly-statement-public-debt/summary-of-treasury-securities-outstanding",
+    "https://fred.stlouisfed.org/series/BAMLH0A0HYM2",
+    "https://fred.stlouisfed.org/series/BUSINV",
+    "https://fred.stlouisfed.org/series/BUSLOANS",
+    "https://fred.stlouisfed.org/series/CES0500000003",
+    "https://fred.stlouisfed.org/series/FEDFUNDS",
+    "https://fred.stlouisfed.org/series/FYFSD",
+    "https://fred.stlouisfed.org/series/OPHNFB",
+    "https://fred.stlouisfed.org/series/WALCL",
+    "https://fred.stlouisfed.org/tags/series?t=imports",
+    "https://fred.stlouisfed.org/tags/series?t=retail%3Bsales",
+    "https://investor.tsmc.com/english",
+    "https://ised-isde.canada.ca/",
+    "https://kof.ethz.ch/en/",
+    "https://kostat.go.kr/ansk/",
+    "https://ncses.nsf.gov/",
+    "https://obr.uk/",
+    "https://tradingeconomics.com/canada/consumer-confidence",
+    "https://tradingeconomics.com/canada/indicators",
+    "https://tradingeconomics.com/china/indicators",
+    "https://tradingeconomics.com/japan/indicators",
+    "https://tradingeconomics.com/mexico/consumer-confidence",
+    "https://tradingeconomics.com/mexico/indicators",
+    "https://tradingeconomics.com/south-korea/indicators",
+    "https://tradingeconomics.com/switzerland/indicators",
+    "https://tradingeconomics.com/taiwan/indicators",
+    "https://tradingeconomics.com/united-kingdom/consumer-confidence",
+    "https://tradingeconomics.com/united-kingdom/indicators",
+    "https://tradingeconomics.com/united-states/business-inventories",
+    "https://tradingeconomics.com/united-states/retail-sales-control-group",
+    "https://ustr.gov/",
+    "https://ustr.gov/about-us/policy-offices/press-office/reports-and-publications",
+    "https://www.bancomext.com/",
+    "https://www.bankofcanada.ca/rates/",
+    "https://www.bankofcanada.ca/rates/banking-and-financial-statistics/",
+    "https://www.bankofengland.co.uk/",
+    "https://www.banxico.org.mx/",
+    "https://www.banxico.org.mx/SieInternet/",
+    "https://www.bazg.admin.ch/bazg/en/home.html",
+    "https://www.bea.gov/",
+    "https://www.bea.gov/data/gdp/gross-domestic-product",
+    "https://www.bea.gov/data/intl-trade-investment/international-trade-goods-and-services",
+    "https://www.bea.gov/data/investment-fixed-assets",
+    "https://www.bea.gov/data/personal-consumption-expenditures-price-index",
+    "https://www.bfs.admin.ch/bfs/en/home.html",
+    "https://www.bis.gov/",
+    "https://www.bls.gov/",
+    "https://www.bls.gov/cpi/",
+    "https://www.bls.gov/eci/",
+    "https://www.bls.gov/lpc/",
+    "https://www.bls.gov/mxp/",
+    "https://www.bls.gov/news.release/empsit.toc.htm",
+    "https://www.boj.or.jp/en/",
+    "https://www.boj.or.jp/en/statistics/dl/loan/",
+    "https://www.boj.or.jp/en/statistics/market/forex/",
+    "https://www.boj.or.jp/en/statistics/pi/",
+    "https://www.boj.or.jp/en/statistics/tk/",
+    "https://www.bok.or.kr/eng/main/main.do",
+    "https://www.canada.ca/en/department-of-finance.html",
+    "https://www.cbc.gov.tw/en/",
+    "https://www.cbo.gov/",
+    "https://www.cbp.gov/trade/quota",
+    "https://www.cbsa-asfc.gc.ca/",
+    "https://www.census.gov/construction/c30/c30index.html",
+    "https://www.census.gov/foreign-trade/index.html",
+    "https://www.census.gov/hfp/btos/index.html",
+    "https://www.census.gov/manufacturing/m3/index.html",
+    "https://www.census.gov/mtis/index.html",
+    "https://www.census.gov/retail/index.html",
+    "https://www.cer-rec.gc.ca/",
+    "https://www.cmegroup.com/markets/interest-rates/cme-fedwatch-tool.html",
+    "https://www.cmhc-schl.gc.ca/",
+    "https://www.conference-board.org/topics/consumer-confidence",
+    "https://www.congress.gov/",
+    "https://www.customs.go.jp/toukei/info/index_e.htm",
+    "https://www.customs.go.kr/english/main.do",
+    "https://www.dol.gov/ui/data.pdf",
+    "https://www.drewry.co.uk/supply-chain-advisors/supply-chain-expertise/world-container-index-assessed-by-drewry",
+    "https://www.edc.ca/",
+    "https://www.efv.admin.ch/efv/en/home.html",
+    "https://www.eia.gov/",
+    "https://www.eia.gov/petroleum/supply/weekly/",
+    "https://www.energy.gov/",
+    "https://www.energy.gov/lpo/loan-programs-office",
+    "https://www.esri.cao.go.jp/en/",
+    "https://www.esri.cao.go.jp/en/sna/menu.html",
+    "https://www.esri.cao.go.jp/en/stat/shouhi/shouhi-e.html",
+    "https://www.exim.gov/",
+    "https://www.federalregister.gov/",
+    "https://www.federalreserve.gov/data/sloos.htm",
+    "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    "https://www.federalreserve.gov/releases/g17/current/",
+    "https://www.gob.mx/se",
+    "https://www.gob.mx/shcp",
+    "https://www.google.com/search?q=https://es.tradingview.com/symbols/GBPGAS/",
+    "https://www.gov.uk/",
+    "https://www.gov.uk/government/organisations/hm-treasury",
+    "https://www.inegi.org.mx/app/indicadores/",
+    "https://www.international.gc.ca/",
+    "https://www.irs.gov/businesses/audit-techniques-guide-credit-for-increasing-research-activities-ie-research-tax-credit-irc-41",
+    "https://www.irs.gov/businesses/small-businesses-self-employed/excise-tax",
+    "https://www.irs.gov/inflation-reduction-act-of-2022",
+    "https://www.ismworld.org/supply-management-news-and-reports/reports/ism-report-on-business/",
+    "https://www.jbic.go.jp/en/",
+    "https://www.marketwatch.com/investing/index/dxy",
+    "https://www.meti.go.jp/english/",
+    "https://www.meti.go.jp/english/statistics/",
+    "https://www.mhlw.go.jp/english/database/db-l/",
+    "https://www.moea.gov.tw/MNS/english/home/English.aspx",
+    "https://www.mof.go.jp/english/",
+    "https://www.newyorkfed.org/research/policy/gscpi",
+    "https://www.nfib.com/surveys/small-business-economic-trends/",
+    "https://www.nist.gov/chips",
+    "https://www.ons.gov.uk/",
+    "https://www.opec.org/opec_web/en/press_room/28.htm",
+    "https://www.pmi.spglobal.com/",
+    "https://www.reuters.com/",
+    "https://www.reuters.com/business/",
+    "https://www.reuters.com/business/energy/",
+    "https://www.reuters.com/markets/",
+    "https://www.reuters.com/technology/",
+    "https://www.reuters.com/world/china/",
+    "https://www.reuters.com/world/japan/",
+    "https://www.reuters.com/world/uk/",
+    "https://www.seco.admin.ch/seco/en/home.html",
+    "https://www.snb.ch/en/",
+    "https://www.stat.go.jp/english/",
+    "https://www.statcan.gc.ca/en/start",
+    "https://www.stats.gov.cn/english/",
+    "https://www.trade.gov/",
+    "https://www.usitc.gov/",
+    "https://www.wto.org/",
+    "https://www.wto.org/english/tratop_e/tpr_e/trade_monitoring_e.htm"
+  ],
+  "macro_sources": {
+    "authorized_json": "authorized_indicators.json",
+    "rss_urls": [],
+    "alpaca_news": true
+  }
 }
