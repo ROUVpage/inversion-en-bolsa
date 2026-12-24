@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=2">
 </head>
 <body>
   <div class="app-shell">
@@ -26,7 +26,6 @@
         <button class="nav-link" data-view="connection">Conexión</button>
       </nav>
       <div class="top-actions">
-        <label class="fomc-control"><input id="fomc-toggle" type="checkbox"><span class="switch"></span><span>Día FOMC</span></label>
         <span class="mode-pill" id="mode-pill"><i></i> SIMULACIÓN</span>
       </div>
     </header>
@@ -39,10 +38,19 @@
         </div>
         <section class="automatic-panel">
           <div><p class="eyebrow">OPERACIÓN AUTOMÁTICA · PAPER ÚNICAMENTE</p><h2>Modo automático</h2><p id="automatic-status-text">Comprobando estado…</p></div>
-          <div class="automatic-controls"><label class="fomc-control"><input id="automatic-toggle" type="checkbox"><span class="switch"></span><span>Automático</span></label><label>Capital USD<input id="automatic-capital" type="number" min="0" step="100" value="10000"><small>0 = equity actual de Alpaca</small></label><button id="automatic-save" class="button button-primary" type="button">Guardar y activar</button><button id="automatic-run-now" class="button button-quiet" type="button">Ejecutar prueba ahora</button></div>
+          <div class="automatic-actions">
+            <button id="automatic-switch" class="button button-quiet" type="button" disabled>Comprobando modo…</button>
+            <button id="macro-study-now" class="button button-quiet" type="button">Ejecutar estudio macro ahora</button>
+          </div>
           <small id="automatic-source">Fuente: auto_indicators.json</small>
-          <p class="automatic-help">Supervisión Paper continua: completa <code>auto_indicators.json</code> o configura <code>AUTO_INDICATORS_URL</code>; el JSON debe incluir indicadores y no contener <code>null</code>. El servidor reevalúa la fuente cada pocos segundos y solo inicia Alpaca Paper dentro de las ventanas configuradas. No rastrea páginas arbitrarias ni obtiene noticias/macroeconomía oficiales sin fuentes autorizadas/conector propio.</p>
-          <div class="autopilot-status"><span id="autopilot-state">ESPERANDO 07:45 ET</span><small id="autopilot-next">Próxima tarea</small><small id="autopilot-times">ET / CET</small></div>
+          <p class="automatic-help">El servidor supervisa los indicadores y el planificador en las ventanas configuradas.</p>
+          <div class="autopilot-status"><span id="autopilot-state">ESPERANDO 07:45 ET</span><small id="autopilot-next">Próxima tarea</small><small id="autopilot-times">ET / CET</small><small id="daily-study-status">Estudio diario: pendiente</small><small id="manual-study-status">Estudio manual: sin ejecutar</small><small id="autopilot-mode">Órdenes automáticas: comprobando</small></div>
+          <div class="collector-status" aria-live="polite">
+            <strong id="collector-state" class="paused">RECOLECTOR: PAUSADO</strong>
+            <span id="collector-read">Última lectura de auto_indicators.json: --</span>
+            <span id="collector-news">Nuevos en la última lectura · RSS: -- · Alpaca: --</span>
+            <small id="collector-error"></small>
+          </div>
         </section>
         <section class="account-panel" aria-live="polite">
           <div class="account-panel-heading"><div><p class="eyebrow">ALPACA PAPER · BALANCE ACTUAL</p><h2>Cuenta y efectivo</h2></div><div class="account-panel-actions"><span id="account-connection" class="soft-tag">CONECTANDO ALPACA</span><button id="account-refresh" class="button button-quiet" type="button" title="Actualizar balance">Actualizar</button></div></div>
@@ -72,16 +80,11 @@
           <button class="button button-primary" data-goto="calculator">Evaluar señales <span aria-hidden="true">↗</span></button>
         </section>
 
-        <div class="section-line live-analysis-heading"><h2>Universo operable</h2><div class="live-analysis-status"><span id="live-analysis-indicator" class="live-analysis-dot"></span><span id="live-analysis-status">Análisis continuo: iniciando</span><small id="live-analysis-updated"></small></div></div>
+        <div class="section-line live-analysis-heading"><h2>Universo operable</h2><div class="live-analysis-status"><span id="live-analysis-indicator" class="live-analysis-dot" title="Análisis continuo: iniciando"></span><span id="live-analysis-status">Análisis continuo: iniciando</span><small id="live-analysis-updated"></small></div></div>
         <section class="asset-grid" id="asset-grid" aria-live="polite"></section>
-        <section class="panel news-report-panel">
-          <div class="panel-heading"><div><p class="eyebrow">INFORME BASADO EN NOTICIAS · HEURÍSTICO</p><h3>Qué mueve los mercados ahora</h3></div><button id="news-report-refresh" class="button button-quiet" type="button">Actualizar informe</button></div>
-          <p id="news-report-status" class="execution-note">Pulsa actualizar para consultar noticias Alpaca y generar el informe.</p>
-          <div id="news-report-output" class="news-report-output"></div>
-        </section>
+        <p id="market-data-status" class="execution-note"></p>
         <section class="below-grid">
           <div class="panel micro-panel"><div class="panel-heading"><div><p class="eyebrow">FILTROS DE APERTURA</p><h3>Microestructura</h3></div><span class="soft-tag">09:30:05 ET</span></div><div id="micro-summary" class="micro-summary"><p>Calcula los datos para comprobar los filtros de cada ETF.</p></div></div>
-          <div class="panel priorities-panel"><div class="panel-heading"><div><p class="eyebrow">ORDEN DE SELECCIÓN</p><h3>Prioridad de activos</h3></div><span class="soft-tag">UNA SOLA ENTRADA</span></div><ol class="priority-list"><li><span>01</span><b>QLD</b><small>Nasdaq-100 · 2x</small></li><li><span>02</span><b>USO</b><small>WTI · 1x</small></li><li><span>03</span><b>KRE</b><small>Bancos regionales</small></li><li><span>04</span><b>TLT</b><small>Treasuries 20+Y</small></li></ol></div>
         </section>
       </section>
 
@@ -89,7 +92,7 @@
         <div class="page-heading"><div><p class="eyebrow">INPUTS · REGLAS EXPLÍCITAS</p><h1>Calculadora macro</h1><p class="subhead">Introduce valores observados. Las comparaciones siguen los operadores del documento maestro.</p></div><button class="button button-quiet" id="clear-inputs">Limpiar datos</button></div>
         <form id="macro-form">
           <div id="indicator-groups" class="indicator-groups"></div>
-          <div class="calculator-footer"><p>Los bloques se topan en EE. UU. 70 pts, socios 25 pts y contexto 5 pts. Los vetos prevalecen sobre conflicto.</p><button class="button button-primary" type="submit">Calcular cuatro activos <span aria-hidden="true">↗</span></button></div>
+          <div class="calculator-footer"><p>Puntuación experimental: impulso 35 pts, VWAP 35 pts y FRED 30 pts. Los vetos prevalecen cuando hay datos.</p><button class="button button-primary" type="submit">Calcular cuatro activos <span aria-hidden="true">↗</span></button></div>
         </form>
       </section>
 
@@ -117,7 +120,7 @@
             <div class="preview-result risk-preview" id="preview-result"><p>Completa los tres pasos para calcular acciones y pérdida máxima.</p></div>
           </div>
           <div class="panel safeguards-panel"><div class="panel-heading"><div><p class="eyebrow">PROTECCIÓN DE CUENTA</p><h3>Salvaguardas</h3></div><span class="soft-tag">ACTIVAS</span></div>
-            <ul class="safeguard-list"><li><span class="safeguard-icon">01</span><div><b>Posiciones simultáneas</b><small>Límite de una posición abierta</small></div><strong>1 MAX</strong></li><li><span class="safeguard-icon">02</span><div><b>Filtro de spread</b><small>Opening range · 09:30–09:31 ET</small></div><strong>≤ 0.08%</strong></li><li><span class="safeguard-icon">03</span><div><b>Kill-switch diario</b><small>Pérdida máxima de sesión</small></div><strong>−3.0%</strong></li><li><span class="safeguard-icon">04</span><div><b>Stops consecutivos</b><small>Bloqueo tras dos SL semanales</small></div><strong>2 SL</strong></li><li><span class="safeguard-icon">05</span><div><b>Día FOMC</b><small>Evaluar 14:05 ET · hard exit intacto</small></div><strong>14:05</strong></li></ul>
+            <ul class="safeguard-list"><li><span class="safeguard-icon">01</span><div><b>Posiciones simultáneas</b><small>Límite de una posición abierta</small></div><strong>1 MAX</strong></li><li><span class="safeguard-icon">02</span><div><b>Filtro de spread</b><small>Opening range · 09:30–09:31 ET</small></div><strong>≤ 0.08%</strong></li><li><span class="safeguard-icon">03</span><div><b>Kill-switch diario</b><small>Pérdida máxima de sesión</small></div><strong>−3.0%</strong></li><li><span class="safeguard-icon">04</span><div><b>Stops consecutivos</b><small>Bloqueo tras dos SL semanales</small></div><strong>2 SL</strong></li></ul>
           </div>
         </div>
         <div class="section-line"><h2>Parámetros por ticker</h2><span>stop y trailing sobre precio de entrada</span></div>

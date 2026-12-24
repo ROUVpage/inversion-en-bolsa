@@ -13,11 +13,11 @@
     "data_release": "08:30:00",
     "score_threshold": 60,
     "block_caps": {
-      "us": 70,
-      "partners": 25,
-      "context": 5
+      "us": 35,
+      "partners": 35,
+      "context": 30
     },
-    "score_rule": "Score_Total = min(70, Score_US) + min(25, Score_Socios) + min(5, Score_Contexto)",
+    "score_rule": "Experimental: 35 puntos por impulso, 35 por VWAP del ETF y 30 por contexto FRED.",
     "conflict_rule": "Una señal estadounidense positiva y otra señal estadounidense adversa en la misma sesión fuerzan total 0 (Liquidez), salvo que haya veto, que prevalece.",
     "comparison_operators": {
       "gte": "mayor o igual que",
@@ -54,6 +54,12 @@
     "premarket_exit_limit_offset_pct": 0.1
   },
   "inputs": [
+    {"key": "qld_above_vwap", "label": "QLD sobre su VWAP", "type": "boolean", "group": "Puntuación experimental"},
+    {"key": "kre_above_vwap", "label": "KRE sobre su VWAP", "type": "boolean", "group": "Puntuación experimental"},
+    {"key": "tlt_above_vwap", "label": "TLT sobre su VWAP", "type": "boolean", "group": "Puntuación experimental"},
+    {"key": "uso_change_pct", "label": "USO frente al cierre previo", "unit": "%", "type": "number", "step": "0.01", "group": "Puntuación experimental"},
+    {"key": "tlt_change_pct", "label": "TLT frente al cierre previo", "unit": "%", "type": "number", "step": "0.01", "group": "Puntuación experimental"},
+    {"key": "wti_fred_change_pct", "label": "Último cambio diario WTI FRED", "unit": "%", "type": "number", "step": "0.01", "group": "Puntuación experimental"},
     {
       "key": "cpi_pce_surprise_pp",
       "label": "CPI / Core PCE MoM",
@@ -190,7 +196,7 @@
     },
     {
       "key": "uso_above_vwap",
-      "label": "WTI sobre VWAP intradía",
+      "label": "USO sobre su VWAP (proxy del ETF, no WTI)",
       "type": "boolean",
       "group": "Microestructura"
     },
@@ -373,6 +379,28 @@
     "crude_inventory_surprise_m": [
       "crude_inventory_actual_m",
       "crude_inventory_consensus_m"
+    ]
+  },
+  "experimental_score_rules": {
+    "QLD": [
+      {"block": "us", "field": "qld_change_pct", "condition": {"op": "gt", "value": 0.15}, "points": 35, "label": "QLD > +0.15% frente al cierre previo"},
+      {"block": "partners", "field": "qld_above_vwap", "condition": {"op": "truthy"}, "points": 35, "label": "QLD sobre su VWAP"},
+      {"block": "context", "field": "cpi_pce_actual_pp", "condition": {"op": "lte", "value": 0.3}, "points": 30, "label": "Último CPI mensual <= +0.3%"}
+    ],
+    "USO": [
+      {"block": "us", "field": "uso_change_pct", "condition": {"op": "gt", "value": 0}, "points": 35, "label": "USO sobre el cierre previo"},
+      {"block": "partners", "field": "uso_above_vwap", "condition": {"op": "truthy"}, "points": 35, "label": "USO sobre su VWAP"},
+      {"block": "context", "field": "wti_fred_change_pct", "condition": {"op": "gt", "value": 0}, "points": 30, "label": "Último cambio diario WTI FRED positivo"}
+    ],
+    "KRE": [
+      {"block": "us", "field": "kre_change_pct", "condition": {"op": "gt", "value": 0.2}, "points": 35, "label": "KRE > +0.20% frente al cierre previo"},
+      {"block": "partners", "field": "kre_above_vwap", "condition": {"op": "truthy"}, "points": 35, "label": "KRE sobre su VWAP"},
+      {"block": "context", "field": "hy_spread_change_bps", "condition": {"op": "lte", "value": 0}, "points": 30, "label": "Último cambio High Yield <= 0 pb"}
+    ],
+    "TLT": [
+      {"block": "us", "field": "tlt_change_pct", "condition": {"op": "gt", "value": 0}, "points": 35, "label": "TLT sobre el cierre previo"},
+      {"block": "partners", "field": "tlt_above_vwap", "condition": {"op": "truthy"}, "points": 35, "label": "TLT sobre su VWAP"},
+      {"block": "context", "field": "cpi_pce_actual_pp", "condition": {"op": "lte", "value": 0.3}, "points": 30, "label": "Último CPI mensual <= +0.3%"}
     ]
   },
   "assets": {
@@ -772,7 +800,7 @@
         {
           "field": "uso_above_vwap",
           "op": "truthy",
-          "label": "WTI por encima de VWAP intradía"
+          "label": "USO por encima de su VWAP (proxy ETF, no WTI)"
         },
         {
           "field": "uso_spread_pct",
@@ -2431,8 +2459,11 @@
     "https://www.wto.org/english/tratop_e/tpr_e/trade_monitoring_e.htm"
   ],
   "macro_sources": {
-    "authorized_json": "authorized_indicators.json",
-    "rss_urls": [],
+    "rss_urls": [
+      "https://www.federalreserve.gov/feeds/press_monetary.xml",
+      "https://www.bls.gov/feed/bls_latest.rss",
+      "https://www.eia.gov/rss/todayinenergy.xml"
+    ],
     "alpaca_news": true
   }
 }

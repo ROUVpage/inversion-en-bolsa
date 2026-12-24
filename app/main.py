@@ -2,32 +2,92 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import threading
 import uuid
 import urllib.request
 import re
-from datetime import date, datetime, time, timezone
+from contextlib import asynccontextmanager
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+from alpaca.common.exceptions import APIError
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from requests.exceptions import RequestException
 
 from app.alpaca_client import AlpacaGateway
-from app.macro_daily_report import MacroDailyReport
+from app.auto_scheduler import AutoScheduler, radar_delay
+from app.macro_daily_report import FRED_INDICATOR_FIELDS, LIVE_INDICATOR_FIELDS, MacroDailyReport
+from app.market_data import MarketData
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config_macro.json"
 STATIC_PATH = ROOT / "app" / "static"
 CONFIG: dict[str, Any] = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 GATEWAY = AlpacaGateway(CONFIG)
+MARKET = MarketData(GATEWAY, list(CONFIG["assets"]), CONFIG["execution"]["max_spread_pct"])
 
-app = FastAPI(title="Macro Desk | Alpaca", version="1.0.0")
+
+def _with_live_indicators(payload: dict[str, Any], market: dict[str, Any]) -> dict[str, Any]:
+    nested = isinstance(payload.get("indicators"), dict)
+    indicators = dict(payload["indicators"] if nested else payload)
+    symbols = market["symbols"]
+    for ticker in ("QLD", "USO", "KRE", "TLT"):
+        item = symbols[ticker]
+        price, previous = item["last_price"], item["previous_close"]
+        change = (float((Decimal(str(price)) / Decimal(str(previous)) - 1) * 100)
+                  if price is not None and previous is not None else None)
+        indicators[f"{ticker.lower()}_change_pct"] = change if change is not None and math.isfinite(change) else None
+        vwap = item.get("score_vwap")
+        indicators[f"{ticker.lower()}_above_vwap"] = (
+            price > vwap if price is not None and vwap is not None else None
+        )
+    indicators["uso_spread_pct"] = symbols["USO"]["spread_pct"]
+    return {**payload, "indicators": indicators} if nested else indicators
+
+
+def _market_results(results: dict[str, dict[str, Any]], market: dict[str, Any]) -> None:
+    for ticker, result in results.items():
+        item = market["symbols"][ticker]
+        spread = item["spread_pct"]
+        if item["last_price"] is None or spread is None or spread > CONFIG["execution"]["max_spread_pct"]:
+            if result["state"] != "En Veto":
+                result["state"] = "Liquidez"
+            result["microstructure_failures"].append("Precio o spread de Alpaca no verificable o fuera de límite.")
+
+
+def auto_trade_enabled() -> bool:
+    return os.getenv("AUTO_TRADE_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    SCHEDULER.start()
+    try:
+        COLLECTOR.start()
+        EXECUTION.start_worker()
+        AUTOMATIC.start_worker()
+        AUTOPILOT.start()
+        yield
+    finally:
+        try:
+            await AUTOPILOT.stop()
+            await EXECUTION.stop_worker()
+            await AUTOMATIC.stop_worker()
+            await COLLECTOR.stop()
+        finally:
+            await SCHEDULER.stop()
+
+
+app = FastAPI(title="Macro Desk | Alpaca", version="1.0.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_PATH), name="static")
 
 
@@ -88,7 +148,8 @@ class FinishSimulationRequest(BaseModel):
 class AutomaticModeRequest(BaseModel):
     enabled: bool
     capital_usd: float | None = Field(default=None, ge=0)
-    eur_per_usd: float = Field(default=0.92, gt=0)
+    eur_per_usd: float | None = Field(default=None, gt=0)
+    confirmed: bool = False
 
 
 class SimulatedAccountStore:
@@ -233,7 +294,7 @@ class ExecutionManager:
                 "metrics": self._metrics(),
             }
 
-    def start(self, request: ExecutionStartRequest) -> dict[str, Any]:
+    def start(self, request: ExecutionStartRequest, market: dict[str, Any] | None = None) -> dict[str, Any]:
         ticker = request.ticker.upper()
         if ticker not in CONFIG["assets"]:
             raise HTTPException(status_code=400, detail="Ticker no configurado")
@@ -244,6 +305,8 @@ class ExecutionManager:
                 raise HTTPException(status_code=400, detail="Paper requiere indicadores para recalcular score y vetos en backend.")
             indicators = _derive_indicators(request.indicators)
             results = {asset: calculate_asset(asset, indicators) for asset in CONFIG["assets"]}
+            if market is not None:
+                _market_results(results, market)
             candidate = results[ticker]
             verified_score = candidate["score_total"]
             veto_detected = candidate["state"] == "En Veto"
@@ -525,12 +588,14 @@ class ExecutionManager:
         self.state["trailing_stop_pct"] = max(stop_pct, current_trailing) if current_trailing is not None else stop_pct
 
     def _paper_phase1(self) -> None:
-        quote = GATEWAY.latest_quote(self.state["ticker"])
-        bid, ask = quote["bid"], quote["ask"]
-        if ask <= 0 or bid <= 0 or ask < bid:
-            self.state["last_error"] = "Cotización premarket inválida."
+        quote = MARKET.snapshot(self._now_et())["symbols"][self.state["ticker"]]
+        ask = quote["ask"]
+        if not MARKET.item_eligible(quote):
+            self.state["last_error"] = "Precio o spread premarket no verificable."
+            self.state["phase1"]["status"] = "LIQUIDEZ"
+            self.state["stage"] = "WAIT_ORB"
             return
-        spread_pct = (ask - bid) / ask * 100
+        spread_pct = quote["spread_pct"]
         self.state["phase1"]["spread_pct"] = round(spread_pct, 5)
         if spread_pct > CONFIG["execution"]["max_spread_pct"]:
             self.state["phase1"]["status"] = "SKIPPED_SPREAD"
@@ -545,7 +610,7 @@ class ExecutionManager:
 
     def _cancel_pending_entry(self) -> None:
         for order in self.state["entry_orders"]:
-            if order.get("status") not in {"filled", "canceled", "rejected", "expired"}:
+            if order.get("status") not in {"filled", "canceled", "rejected", "expired", "pending_cancel"}:
                 GATEWAY.cancel_order(order["id"])
 
     def _paper_phase2(self, now: datetime) -> None:
@@ -555,16 +620,19 @@ class ExecutionManager:
             self.state["phase2_processed"] = True
             self.state["stage"] = "POSITION_OPEN" if self.state["position_qty"] else "COMPLETED"
             return
-        bars = GATEWAY.opening_range_bars(self.state["ticker"], now.date())
-        if not bars:
+        market = MARKET.snapshot(now)["symbols"][self.state["ticker"]]
+        if not MARKET.item_eligible(market):
+            self.state["phase2"].update({"status": "LIQUIDEZ", "allocation_pct": 0})
+            self.state["phase2_processed"] = True
+            self.state["stage"] = "POSITION_OPEN" if self.state["position_qty"] else "COMPLETED"
+            self.state["last_error"] = "Precio o spread ORB no verificable."
+            return
+        if not market["or_complete"] or market["OR_High"] is None or market["vwap"] is None:
             self.state["phase2"].update({"status": "NO_ORB_DATA", "allocation_pct": 0})
             self.state["phase2_processed"] = True
             self.state["stage"] = "POSITION_OPEN" if self.state["position_qty"] else "COMPLETED"
             return
-        or_high = max(bar["high"] for bar in bars)
-        volume = sum(bar["volume"] for bar in bars)
-        vwap = sum(bar["vwap"] * bar["volume"] for bar in bars) / volume if volume else 0
-        price = GATEWAY.latest_trade_price(self.state["ticker"])
+        or_high, vwap, price = market["OR_High"], market["vwap"], market["last_price"]
         self.state["phase2"].update({"or_high": or_high, "vwap": vwap, "price": price})
         confirmed = price > or_high and price > vwap
         if not confirmed:
@@ -576,9 +644,7 @@ class ExecutionManager:
         allocation = CONFIG["execution"]["orb_allocation"] if self.state["strategy"] == "STAR" and phase1_filled else 1.0
         if allocation < 1:
             allocation = min(allocation, max(0.0, 1.0 - self.state["position_fraction"]))
-        quote = GATEWAY.latest_quote(self.state["ticker"])
-        if quote["ask"] <= 0:
-            raise RuntimeError("No hay Ask válido para la orden ORB.")
+        quote = market
         current_position = self._position()
         native_stop_pct = None if current_position else CONFIG["assets"][self.state["ticker"]]["sl_regular"]
         submitted = self._submit_buy(allocation, quote["ask"], "PHASE2", False, native_stop_pct)
@@ -655,6 +721,10 @@ class ExecutionManager:
         with self.lock:
             if not self._is_active() or self.state["mode"] != "paper":
                 return
+            if not auto_trade_enabled():
+                self.state["last_error"] = "AUTO_TRADE_ENABLED=false: órdenes automáticas y protección automatizada desactivadas."
+                self._save_state()
+                return
             now = self._now_et()
             if now.date().isoformat() != self.state["session_date_et"]:
                 self.state["stage"] = "EXPIRED"
@@ -665,7 +735,16 @@ class ExecutionManager:
                 self._refresh_orders()
                 position = self._position()
                 if self.state["strategy"] == "STAR" and self.state["stage"] in {"WAIT_PREMARKET", "PREMARKET"} and self.state["phase1"]["status"] == "PENDING" and now.time() >= self._parse_et(CONFIG["execution"]["premarket_entry_time_et"]):
-                    self._paper_phase1()
+                    try:
+                        if not AUTOMATIC.state["enabled"]:
+                            raise ValueError("Nuevas entradas automáticas desactivadas.")
+                        AUTOMATIC._entry_indicators(now)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        self.state["phase1"]["status"] = "LIQUIDEZ"
+                        self.state["stage"] = "WAIT_ORB"
+                        self.state["last_error"] = str(error)
+                    else:
+                        self._paper_phase1()
                 if self.state["stage"] == "PREMARKET":
                     phase1_filled = any(order.get("phase") == "PHASE1" and order.get("seen_qty", 0) > 0 for order in self.state["entry_orders"])
                     if phase1_filled and now.time() < self._parse_et(CONFIG["execution"]["regular_open_et"]):
@@ -684,7 +763,7 @@ class ExecutionManager:
                                 self.state["virtual_stop_triggered"] = True
                                 self.state["stop_kind"] = "virtual"
                 open_time = self._parse_et(CONFIG["execution"]["regular_open_et"])
-                if not self.state["regular_open_processed"] and now.time() >= open_time:
+                if not self.state["hard_exit_sent"] and not self.state["regular_open_processed"] and now.time() >= open_time:
                     self._cancel_pending_entry()
                     for exit_order in self.state["exit_orders"]:
                         if exit_order.get("status") not in {"filled", "canceled", "rejected", "expired"}:
@@ -695,17 +774,25 @@ class ExecutionManager:
                         self._submit_stop(position, CONFIG["assets"][self.state["ticker"]]["sl_regular"])
                     self.state["regular_open_processed"] = True
                     self.state["stage"] = "WAIT_ORB" if position or self.state["strategy"] in {"STAR", "ORB"} else "COMPLETED"
-                if self.state["regular_open_processed"] and not self.state["phase2_processed"] and now.time() >= self._parse_et(CONFIG["execution"]["orb_confirm_time_et"]):
+                if not self.state["hard_exit_sent"] and self.state["regular_open_processed"] and not self.state["phase2_processed"] and now.time() >= self._parse_et(CONFIG["execution"]["orb_confirm_time_et"]):
                     if self.state["virtual_stop_triggered"]:
                         self.state["phase2"].update({"status": "SKIPPED_AFTER_VIRTUAL_STOP", "allocation_pct": 0})
                         self.state["phase2_processed"] = True
                     else:
-                        self._paper_phase2(now)
+                        try:
+                            if not AUTOMATIC.state["enabled"]:
+                                raise ValueError("Nuevas entradas automáticas desactivadas.")
+                            AUTOMATIC._entry_indicators(now)
+                        except (OSError, ValueError, RuntimeError) as error:
+                            self.state["phase2"].update({"status": "LIQUIDEZ", "allocation_pct": 0})
+                            self.state["phase2_processed"] = True
+                            self.state["stage"] = "POSITION_OPEN" if position else "COMPLETED"
+                            self.state["last_error"] = str(error)
+                        else:
+                            self._paper_phase2(now)
                 position = self._position()
                 if position and self.state["regular_open_processed"] and not self.state["hard_exit_sent"]:
                     self._manage_trailing(position)
-                if now.time() >= self._parse_et(CONFIG["execution"]["hard_exit_et"]) and not self.state["hard_exit_sent"]:
-                    self._hard_exit()
                 self._refresh_orders()
                 self._position()
                 self._finalize_if_closed()
@@ -740,6 +827,7 @@ class AutomaticManager:
         self.state_path = ROOT / "automatic_state.json"
         self.indicators_path = ROOT / "auto_indicators.json"
         self.task: asyncio.Task[None] | None = None
+        self.lock = threading.RLock()
         self.enabled = os.getenv("AUTO_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
         self.url = os.getenv("AUTO_INDICATORS_URL", "").strip()
         try:
@@ -751,28 +839,53 @@ class AutomaticManager:
             "capital_usd": float(stored.get("capital_usd", os.getenv("AUTO_CAPITAL_USD", 10000))),
             "eur_per_usd": float(stored.get("eur_per_usd", os.getenv("AUTO_EUR_PER_USD", 0.92))),
             "last_session": stored.get("last_session"),
+            "last_entry_session": stored.get("last_entry_session"),
             "last_evaluation_at": stored.get("last_evaluation_at"),
             "last_status": stored.get("last_status", "Esperando activación"),
             "last_error": stored.get("last_error"),
-            "source": "URL" if self.url else "auto_indicators.json",
+            "last_scores": stored.get("last_scores"),
+            "source": "auto_indicators.json",
         }
 
     def _save(self) -> None:
-        temporary = self.state_path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(self.state, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(temporary, self.state_path)
+        with self.lock:
+            temporary = self.state_path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(self.state, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(temporary, self.state_path)
 
     def snapshot(self) -> dict[str, Any]:
-        return {**self.state, "paper_ready": GATEWAY.status()["configured"] and GATEWAY.is_paper}
+        return {
+            **self.state,
+            "paper_ready": GATEWAY.status()["configured"] and GATEWAY.is_paper,
+            "auto_trade_enabled": auto_trade_enabled(),
+        }
 
     def configure(self, request: AutomaticModeRequest) -> dict[str, Any]:
-        self.state["enabled"] = request.enabled
-        if request.capital_usd is not None:
-            self.state["capital_usd"] = request.capital_usd
-        self.state["eur_per_usd"] = request.eur_per_usd
-        self.state["last_status"] = "Armado" if request.enabled else "Detenido"
-        self.state["last_error"] = None
-        self._save()
+        with self.lock:
+            with EXECUTION.lock:
+                self.state["enabled"] = request.enabled
+                if request.capital_usd is not None:
+                    self.state["capital_usd"] = request.capital_usd
+                if request.eur_per_usd is not None:
+                    self.state["eur_per_usd"] = request.eur_per_usd
+                self.state["last_status"] = "Armado" if request.enabled else "Nuevas entradas desactivadas"
+                self.state["last_error"] = None
+                self._save()
+                if not request.enabled and auto_trade_enabled() and (EXECUTION.state or {}).get("mode") == "paper":
+                    failures = []
+                    for order in EXECUTION.state.get("entry_orders", []):
+                        if order.get("status") in {"filled", "canceled", "rejected", "expired", "pending_cancel"}:
+                            continue
+                        try:
+                            GATEWAY.cancel_order(order["id"])
+                            order["status"] = "pending_cancel"
+                        except (APIError, RequestException, OSError, RuntimeError) as error:
+                            failures.append(f"{order['id']}: {error}")
+                    EXECUTION._save_state()
+                    if failures:
+                        self.state["last_error"] = "Cancelación no confirmada: " + "; ".join(failures)
+                        self._save()
+                        raise HTTPException(status_code=502, detail=f"Entradas desactivadas, pero {self.state['last_error']}. Revisa Alpaca.")
         return self.snapshot()
 
     def _load_indicators(self) -> dict[str, Any]:
@@ -783,43 +896,101 @@ class AutomaticManager:
                 payload = json.loads(response.read().decode("utf-8"))
         else:
             payload = json.loads(self.indicators_path.read_text(encoding="utf-8"))
+        return self._validate_indicators(payload)
+
+    def _validate_indicators(self, payload: Any) -> dict[str, Any]:
         if isinstance(payload, dict) and isinstance(payload.get("indicators"), dict):
             payload = payload["indicators"]
         if not isinstance(payload, dict):
             raise ValueError("La fuente automática debe contener un objeto JSON de indicadores.")
 
-        required: set[str] = set()
-        for pairs in CONFIG.get("derived_differences", {}).values():
-            required.update(pairs)
-
-        def collect_condition_fields(condition: dict[str, Any]) -> None:
-            if "field" in condition:
-                required.add(condition["field"])
-            for item in condition.get("conditions", []):
-                collect_condition_fields(item)
-
-        for asset in CONFIG["assets"].values():
-            for rule in asset.get("score_rules", []) + asset.get("veto_rules", []):
-                required.add(rule["field"])
-                collect_condition_fields(rule["condition"])
-            for rule in asset.get("microstructure", []):
-                required.add(rule["field"])
-
-        derived_targets = set(CONFIG.get("derived_differences", {}).keys())
-        required -= derived_targets
+        required = FRED_INDICATOR_FIELDS | LIVE_INDICATOR_FIELDS
         missing = sorted(key for key in required if key not in payload)
         if missing:
             raise ValueError(f"Indicadores automáticos faltantes: {', '.join(missing[:12])}")
         incomplete = [key for key in required if payload.get(key) is None]
         if incomplete:
             raise ValueError(f"Indicadores automáticos incompletos: {', '.join(incomplete[:12])}")
+        invalid = sorted(
+            key for key in required
+            if (not isinstance(payload[key], bool) if key == "uso_above_vwap" else
+                isinstance(payload[key], bool) or not isinstance(payload[key], (int, float))
+                or not math.isfinite(payload[key]))
+        )
+        invalid.extend(
+            key for key, value in payload.items()
+            if key not in required and isinstance(value, float) and not math.isfinite(value)
+        )
+        if invalid:
+            raise ValueError(f"Indicadores automáticos inválidos: {', '.join(invalid)}")
         return payload
 
+    def _read_local_payload(self, now: datetime) -> dict[str, Any]:
+        payload = json.loads(self.indicators_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("auto_indicators.json debe contener un objeto JSON.")
+        updated = payload.get("indicators_updated_at_et", payload.get("updated_at_et"))
+        if not isinstance(updated, str):
+            raise ValueError("Falta updated_at_et en auto_indicators.json.")
+        try:
+            updated_at = datetime.fromisoformat(updated.replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ValueError("updated_at_et no es una fecha válida.") from error
+        if updated_at.tzinfo is None or updated_at.astimezone(ZoneInfo("America/New_York")).date() != now.date():
+            raise ValueError("auto_indicators.json no está actualizado a la sesión ET actual.")
+        return payload
+
+    def _entry_indicators(self, now: datetime, market: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = self._read_local_payload(now)
+        if payload.get("veto_breaking_news") is not False or self.state.get("breaking_veto") is True:
+            raise ValueError("Veto de noticias activo.")
+        if payload.get("macro_complete") is False:
+            raise ValueError("Estudio macro incompleto; mantener LIQUIDEZ.")
+        report = COLLECTOR.report_result()
+        try:
+            report_at = datetime.fromisoformat(report["updated_at_et"].replace("Z", "+00:00"))
+        except (KeyError, AttributeError, ValueError) as error:
+            raise ValueError("Fecha del radar de noticias no disponible.") from error
+        if report_at.tzinfo is None or report_at.astimezone(ZoneInfo("America/New_York")).date() != now.date():
+            raise ValueError("El radar de noticias no está actualizado a la sesión ET actual.")
+        if report.get("veto_breaking_news") is not False:
+            raise ValueError("Veto de noticias activo o no disponible.")
+        rss_urls = CONFIG["macro_sources"]["rss_urls"]
+        if report.get("alpaca_warning") and len(report.get("rss_warnings", [])) >= len(rss_urls):
+            raise ValueError("No hay noticias Alpaca ni RSS oficiales disponibles.")
+        return self._validate_indicators(_with_live_indicators(payload, market or MARKET.snapshot(now)))
+
     def _tick(self, force: bool = False) -> None:
-        if not self.state["enabled"] and not force:
+        with self.lock:
+            self._tick_locked(force)
+
+    def _tick_locked(self, force: bool = False) -> None:
+        if not self.state["enabled"] and auto_trade_enabled():
             return
         now = EXECUTION._now_et()
         session = now.date().isoformat()
+        if not auto_trade_enabled():
+            self.state["last_status"] = "SIMULACIÓN"
+            self.state["last_error"] = "AUTO_TRADE_ENABLED=false: órdenes automáticas desactivadas."
+            try:
+                payload = _with_live_indicators(self._read_local_payload(now), MARKET.snapshot(now))
+                indicators = _derive_indicators(self._validate_indicators(payload))
+                self.state["last_scores"] = {
+                    ticker: calculate_asset(ticker, indicators)["score_total"]
+                    for ticker in CONFIG["assets"]
+                }
+                self.state["last_evaluation_at"] = now.isoformat()
+                logging.getLogger(__name__).info("Evaluación automática simulada: %s", self.state["last_scores"])
+            except (OSError, ValueError, RuntimeError) as error:
+                self.state["last_scores"] = None
+                self.state["last_error"] += f" Evaluación no disponible: {error}"
+            self._save()
+            return
+        if self.state.get("last_entry_session") == session:
+            self.state["last_status"] = "LIQUIDEZ"
+            self.state["last_error"] = "Ya se intentó una entrada automática en esta sesión."
+            self._save()
+            return
         evaluation = EXECUTION._parse_et(CONFIG["execution"]["premarket_entry_time_et"])
         if not force and now.time() < evaluation:
             return
@@ -835,8 +1006,16 @@ class AutomaticManager:
                 self.state["last_status"] = "No bursátil"
                 self._save()
                 return
-            indicators = _derive_indicators(self._load_indicators())
+            try:
+                market = MARKET.snapshot(now)
+                indicators = _derive_indicators(self._entry_indicators(now, market))
+            except (OSError, ValueError, json.JSONDecodeError, RuntimeError) as error:
+                self.state["last_status"] = "LIQUIDEZ"
+                self.state["last_error"] = str(error)
+                self._save()
+                return
             results = {ticker: calculate_asset(ticker, indicators) for ticker in CONFIG["assets"]}
+            _market_results(results, market)
             ticker = _recommend(results, indicators)
             self.state["last_session"] = session
             self.state["last_evaluation_at"] = now.isoformat()
@@ -862,8 +1041,14 @@ class AutomaticManager:
             if EXECUTION._is_active():
                 self.state["last_status"] = "Ejecución activa; supervisando posición"
             else:
-                result = EXECUTION.start(request)
-                EXECUTION.start_worker()
+                if not MARKET.eligible(ticker, EXECUTION._now_et()):
+                    self.state["last_status"] = "LIQUIDEZ"
+                    self.state["last_error"] = "Precio o spread de Alpaca no verificable o fuera de límite."
+                    self._save()
+                    return
+                self.state["last_entry_session"] = session
+                self._save()
+                result = EXECUTION.start(request, market=market)
                 self.state["last_status"] = "Ejecución iniciada" if result.get("started") else result.get("reason", "No iniciado")
             self.state["last_error"] = None
         except Exception as error:
@@ -876,9 +1061,46 @@ class AutomaticManager:
         return self.snapshot()
 
     async def run(self) -> None:
+        calendar_day = None
+        market_close = None
+        previous_day = None
+        next_calendar_attempt = 0.0
+        loop = asyncio.get_running_loop()
         while True:
-            await asyncio.to_thread(self._tick)
-            await asyncio.sleep(5)
+            started = loop.time()
+            now = EXECUTION._now_et()
+            if now.weekday() < 5 and time(8, 28) <= now.time() < time(15, 52):
+                if calendar_day != now.date() and loop.time() >= next_calendar_attempt:
+                    try:
+                        market_close = await asyncio.to_thread(GATEWAY.market_close_et, now.date())
+                        previous_day = await asyncio.to_thread(GATEWAY.previous_trading_day, now.date()) if market_close else None
+                        calendar_day = now.date()
+                    except Exception as error:
+                        next_calendar_attempt = loop.time() + 60
+                        logging.getLogger(__name__).error("Calendario del Nivel 2 no disponible: %s", error)
+                        self.state["last_status"] = "LIQUIDEZ"
+                        self.state["last_error"] = f"Calendario de mercado no disponible: {error}"
+                        MARKET.pause(self.state["last_error"])
+                if calendar_day == now.date() and market_close is not None and now < market_close - timedelta(minutes=8):
+                    try:
+                        await MARKET.refresh(now, previous_day)
+                        finished = EXECUTION._now_et()
+                        if finished.date() == now.date() and finished.time() < time(15, 52) and finished < market_close - timedelta(minutes=8):
+                            await asyncio.to_thread(self._tick)
+                        else:
+                            MARKET.pause("Fuera de la sesión operativa.")
+                    except Exception as error:
+                        logging.getLogger(__name__).exception("Error del bucle de mercado")
+                        self.state["last_status"] = "LIQUIDEZ"
+                        self.state["last_error"] = f"Error del bucle de mercado: {error}"
+                        MARKET.pause(self.state["last_error"])
+                elif calendar_day == now.date():
+                    self.state["last_status"] = "LIQUIDEZ"
+                    self.state["last_error"] = "Mercado cerrado o fuera de la sesión operativa."
+                    MARKET.pause(self.state["last_error"])
+            else:
+                MARKET.pause("Fuera de la sesión operativa.")
+            await asyncio.sleep(max(0.0, 4 - (loop.time() - started)))
 
     def start_worker(self) -> None:
         if self.task is None or self.task.done():
@@ -892,23 +1114,142 @@ class AutomaticManager:
             except asyncio.CancelledError:
                 pass
 
+        MARKET.pause("Bucle de mercado detenido.")
+
 
 AUTOMATIC = AutomaticManager()
+
+
+def collector_delay(now: datetime, last_attempt: datetime | None) -> float:
+    now = now.astimezone(ZoneInfo("America/New_York"))
+    start = now.replace(hour=8, minute=28, second=0, microsecond=0)
+    end = now.replace(hour=8, minute=35, second=0, microsecond=0)
+    in_window = start <= now < end
+    if last_attempt is None or (in_window and last_attempt < start):
+        return 0
+    interval = 30 if in_window else 300
+    delay = max(0.0, interval - (now.timestamp() - last_attempt.timestamp()))
+    next_boundary = start if now < start else end if in_window else start + timedelta(days=1)
+    return min(delay, max(0.0, next_boundary.timestamp() - now.timestamp()))
+
+
+class IndicatorCollector:
+    def __init__(self, report: MacroDailyReport) -> None:
+        self.report = report
+        self.task: asyncio.Task[None] | None = None
+        self.stop_event: asyncio.Event | None = None
+        self.cycle_lock = asyncio.Lock()
+        self.calendar_date: date | None = None
+        self.market_close: datetime | None = None
+        self.state: dict[str, Any] = {
+            "active": False, "last_read_at": None, "rss_new": None,
+            "rss_warnings": [], "alpaca_new": None, "alpaca_warning": None, "error": None,
+            "sources_ok": [], "sources_failed": [],
+        }
+        self.last_report: dict[str, Any] | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        return dict(self.state)
+
+    def report_result(self) -> dict[str, Any]:
+        if not self.state["active"] or self.last_report is None:
+            raise RuntimeError(self.state["error"] or "Recolector todavía sin lectura válida.")
+        return self.last_report
+
+    def _collect(self) -> dict[str, Any]:
+        result = self.report.run_radar()
+        json.loads(self.report.output_path.read_text(encoding="utf-8"))
+        with AUTOMATIC.lock:
+            AUTOMATIC.state["breaking_veto"] = result["veto_breaking_news"]
+            AUTOMATIC._save()
+        return result
+
+    @staticmethod
+    def _now_et() -> datetime:
+        return datetime.now(ZoneInfo("America/New_York"))
+
+    def _market_close_et(self, day: date) -> datetime | None:
+        return self.report.gateway.market_close_et(day)
+
+    async def _wait(self, delay: float) -> None:
+        try:
+            await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+
+    async def run(self) -> None:
+        last_attempt = None
+        while not self.stop_event.is_set():
+            now = self._now_et()
+            if now.weekday() >= 5 or now.time() < time(8, 28):
+                self.state = {**self.state, "active": False}
+                await self._wait(60)
+                continue
+            if self.calendar_date != now.date():
+                try:
+                    self.market_close = await asyncio.to_thread(self._market_close_et, now.date())
+                    self.calendar_date = now.date()
+                except Exception as error:
+                    logging.getLogger(__name__).error("No se pudo verificar el calendario del radar: %s", error)
+                    self.state = {**self.state, "active": False, "error": f"Calendario no disponible: {error}"}
+                    await self._wait(60)
+                    continue
+            if self.market_close is None or now >= self.market_close - timedelta(minutes=8):
+                self.state = {**self.state, "active": False}
+                await self._wait(60)
+                continue
+            delay = radar_delay(now, last_attempt)
+            if delay > 0:
+                await self._wait(delay)
+                continue
+            last_attempt = now
+            try:
+                async with self.cycle_lock:
+                    result = await asyncio.to_thread(self._collect)
+                self.last_report = result
+                self.state = {
+                    "active": True, "last_read_at": datetime.now(timezone.utc).isoformat(),
+                    "rss_new": result["rss_new"], "rss_warnings": result["rss_warnings"],
+                    "alpaca_new": result["alpaca_new"],
+                    "alpaca_warning": result["alpaca_warning"], "error": None,
+                    "sources_ok": result["sources_ok"], "sources_failed": result["sources_failed"],
+                }
+            except Exception as error:
+                logging.getLogger(__name__).exception("Error en el recolector de indicadores")
+                self.state = {**self.state, "active": False, "error": str(error)}
+
+    def start(self) -> None:
+        if self.task is None or self.task.done():
+            self.stop_event = asyncio.Event()
+            self.task = asyncio.create_task(self.run())
+
+    async def stop(self) -> None:
+        if self.task and self.stop_event:
+            self.stop_event.set()
+            await self.task
+            self.state = {**self.state, "active": False}
+
+
+COLLECTOR = IndicatorCollector(MacroDailyReport(ROOT, GATEWAY, CONFIG))
 
 
 class DailyAutopilot:
     def __init__(self) -> None:
         self.state_path = ROOT / "daily_state.json"
         self.task: asyncio.Task[None] | None = None
-        self.report = MacroDailyReport(ROOT, GATEWAY, CONFIG)
+        self.lock = threading.RLock()
+        self.stop_event: asyncio.Event | None = None
         self.last_news_check = None
         self.last_sondeo_check = None
 
     def _read_state(self) -> dict[str, Any]:
         try:
-            return json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return {}
+        if not isinstance(state, dict):
+            raise ValueError("daily_state.json debe contener un objeto JSON.")
+        return state
 
     def _write_state(self, state: dict[str, Any]) -> None:
         temporary = self.state_path.with_suffix(".json.tmp")
@@ -922,46 +1263,113 @@ class DailyAutopilot:
             state = {"date": now.date().isoformat(), "status": "ESPERANDO 07:45 ET", "tasks": {}, "next_task": "07:45 ET escaneo diario", "hard_exit_done": False}
         state["market_time_et"] = now.isoformat()
         state["market_time_madrid"] = now.astimezone(ZoneInfo("Europe/Madrid")).isoformat()
+        state["auto_trade_enabled"] = auto_trade_enabled()
+        state["simulated_scores"] = AUTOMATIC.state.get("last_scores")
         return state
 
     def _set(self, status: str, task: str, result: Any = None, next_task: str | None = None) -> dict[str, Any]:
-        now = EXECUTION._now_et()
-        state = self._read_state()
-        if state.get("date") != now.date().isoformat():
-            state = {"date": now.date().isoformat(), "status": status, "tasks": {}, "next_task": next_task, "hard_exit_done": False}
-        state["status"] = status
-        state["tasks"] = state.get("tasks", {})
-        state["tasks"][task] = {"at": now.isoformat(), "result": result}
-        if next_task:
-            state["next_task"] = next_task
-        self._write_state(state)
-        return state
+        with self.lock:
+            now = EXECUTION._now_et()
+            state = self._read_state()
+            if state.get("date") != now.date().isoformat():
+                state = {"date": now.date().isoformat(), "status": status, "tasks": {}, "next_task": next_task, "hard_exit_done": False}
+            state["status"] = status
+            state["tasks"] = state.get("tasks", {})
+            state["tasks"][task] = {"at": now.isoformat(), "result": result}
+            if next_task:
+                state["next_task"] = next_task
+            self._write_state(state)
+            return state
 
     def _guard(self, task: str) -> bool:
         state = self._read_state()
         return task not in state.get("tasks", {})
 
+    def daily_study_reserved(self, now: datetime) -> bool:
+        with self.lock:
+            state = self._read_state()
+            return state.get("date") == now.date().isoformat() and bool(state.get("daily_study_done"))
+
+    def reserve_daily_study(self, now: datetime) -> bool:
+        with self.lock:
+            state = self._read_state()
+            if state.get("date") != now.date().isoformat():
+                state = {"date": now.date().isoformat(), "status": "ESPERANDO 07:45 ET", "tasks": {}, "next_task": "07:45 ET escaneo diario", "hard_exit_done": False}
+            if state.get("daily_study_done"):
+                return False
+            state.update({"daily_study_done": True, "daily_study_at_et": now.isoformat(), "daily_study_status": "running"})
+            self._write_state(state)
+            return True
+
+    def recover_interrupted_daily_study(self) -> None:
+        with self.lock:
+            state = self._read_state()
+            changed = False
+            if state.get("daily_study_done") and state.get("daily_study_status") == "running":
+                state["daily_study_status"] = "error"
+                state["daily_study_error"] = "Estudio interrumpido al cerrar el servidor."
+                changed = True
+            if state.get("manual_study_status") == "running":
+                state["manual_study_status"] = "error"
+                state["manual_study_error"] = "Estudio interrumpido al cerrar el servidor."
+                changed = True
+            if changed:
+                self._write_state(state)
+
+    def finish_daily_study(self, now: datetime, status: str, error: str | None) -> None:
+        with self.lock:
+            state = self._read_state()
+            if state.get("date") != now.date().isoformat():
+                logging.getLogger(__name__).error("El estudio diario terminó después de cambiar la sesión ET.")
+                return
+            state["daily_study_status"] = status
+            state["daily_study_error"] = error
+            self._write_state(state)
+
+    def start_manual_study(self, now: datetime) -> None:
+        with self.lock:
+            state = self._read_state()
+            if state.get("date") != now.date().isoformat():
+                state = {"date": now.date().isoformat(), "status": "ESPERANDO 07:45 ET", "tasks": {}, "next_task": "07:45 ET escaneo diario", "hard_exit_done": False}
+            state.update({"manual_study_at_et": now.isoformat(), "manual_study_status": "running", "manual_study_error": None})
+            self._write_state(state)
+
+    def finish_manual_study(self, now: datetime, status: str, error: str | None) -> None:
+        with self.lock:
+            state = self._read_state()
+            if state.get("date") != now.date().isoformat():
+                logging.getLogger(__name__).error("El estudio manual terminó después de cambiar la sesión ET.")
+                return
+            state["manual_study_status"] = status
+            state["manual_study_error"] = error
+            self._write_state(state)
+
     def start(self) -> None:
         if self.task is None or self.task.done():
+            self.stop_event = asyncio.Event()
             self.task = asyncio.create_task(self.run())
 
     async def stop(self) -> None:
-        if self.task:
-            self.task.cancel()
-            try:
-                await self.task
-            except asyncio.CancelledError:
-                pass
+        if self.task and self.stop_event:
+            self.stop_event.set()
+            await self.task
 
     async def run(self) -> None:
-        while True:
+        while not self.stop_event.is_set():
             try:
                 await asyncio.to_thread(self._tick)
             except Exception as error:
                 self._set("ERROR AUTOPILOT", "error", str(error), "Reintentando en 5 segundos")
-            await asyncio.sleep(5)
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
 
     def _tick(self) -> None:
+        with self.lock:
+            self._tick_locked()
+
+    def _tick_locked(self) -> None:
         now = EXECUTION._now_et()
         if now.weekday() >= 5:
             self._set("FIN DE SEMANA", "weekend", "Mercados cerrados", "Próximo día hábil")
@@ -971,33 +1379,21 @@ class DailyAutopilot:
             state = {"date": now.date().isoformat(), "status": "ESPERANDO 07:45 ET", "tasks": {}, "next_task": "07:45 ET escaneo diario", "hard_exit_done": False}
             self._write_state(state)
 
-        if now.time() >= EXECUTION._parse_et("07:45:00") and self._guard("07_45_report"):
-            try:
-                report = self.report.run()
-                AUTOMATIC.state["breaking_veto"] = report["veto_breaking_news"]
-                AUTOMATIC._save()
-                self._set("ESCANEO COMPLETADO", "07_45_report", report, "08:28 ET sondeo rápido")
-            except Exception as error:
-                self._set("ERROR 07:45", "07_45_report", str(error), "Reintentando sondeo")
-
         if EXECUTION._parse_et("08:28:00") <= now.time() <= EXECUTION._parse_et("08:35:00"):
             sondeo_key = now.strftime("%H:%M")
             last = self.last_sondeo_check
             if last is None or (now.timestamp() - last) >= 30:
                 self.last_sondeo_check = now.timestamp()
                 try:
-                    report = self.report.run()
-                    AUTOMATIC.state["breaking_veto"] = report["veto_breaking_news"]
-                    AUTOMATIC._save()
+                    report = COLLECTOR.report_result()
                     self._set("VIGILANDO PRE-MARKET", "sondeo_" + sondeo_key, report, "08:32 ET fase pre-market")
                 except Exception as error:
                     self._set("ERROR SONDEO", "sondeo_" + sondeo_key, str(error), "Reintentando en 30 segundos")
 
         if now.time() >= EXECUTION._parse_et("08:32:00") and self._guard("08_32_phase1"):
             try:
-                if not AUTOMATIC.state.get("breaking_veto"):
-                    AUTOMATIC._tick(force=True)
-                self._set("VIGILANDO PRE-MARKET", "08_32_phase1", "evaluación premarket enviada", "09:30 ET transición regular")
+                AUTOMATIC._tick(force=True)
+                self._set(AUTOMATIC.state["last_status"], "08_32_phase1", AUTOMATIC.state["last_error"], "09:30 ET transición regular")
             except Exception as error:
                 self._set("ERROR 08:32", "08_32_phase1", str(error), "09:30 ET transición regular")
 
@@ -1006,9 +1402,7 @@ class DailyAutopilot:
             if last is None or (now.timestamp() - last) >= 60:
                 self.last_news_check = now.timestamp()
                 try:
-                    report = self.report.run()
-                    AUTOMATIC.state["breaking_veto"] = report["veto_breaking_news"]
-                    AUTOMATIC._save()
+                    report = COLLECTOR.report_result()
                     self._set("RADAR NOTICIAS ACTIVO", "news_radar", report, "09:45 ET ORB")
                 except Exception as error:
                     self._set("ERROR RADAR", "news_radar", str(error), "Reintentando en 60 segundos")
@@ -1019,12 +1413,23 @@ class DailyAutopilot:
         if now.time() >= EXECUTION._parse_et("09:45:01") and self._guard("09_45_orb"):
             self._set("OPERANDO ORB", "09_45_orb", "fase ORB evaluada por worker", "15:52 ET cierre obligatorio")
 
-        if now.time() >= EXECUTION._parse_et("15:52:00"):
+        close_et = None
+        if GATEWAY.is_paper and GATEWAY.api_key and GATEWAY.secret_key:
+            close_et = GATEWAY.market_close_et(now.date())
+        hard_exit_at = close_et - timedelta(minutes=8) if close_et is not None else None
+        if hard_exit_at is not None and now >= hard_exit_at:
             state = self._read_state()
             if not state.get("hard_exit_done"):
                 try:
-                    if GATEWAY.status()["configured"] and GATEWAY.is_paper:
+                    if not auto_trade_enabled():
+                        self._set("SIMULACIÓN", "close_simulated", "Cierre no enviado: AUTO_TRADE_ENABLED=false.", "Próximo día hábil")
+                        return
+                    with EXECUTION.lock:
                         GATEWAY.close_all_positions(cancel_orders=True)
+                        if EXECUTION._is_active() and EXECUTION.state["mode"] == "paper":
+                            EXECUTION.state["hard_exit_sent"] = True
+                            EXECUTION.state["stage"] = "EXIT_PENDING"
+                            EXECUTION._save_state()
                     execution = EXECUTION.snapshot().get("active") or {}
                     log_path = ROOT / "trades_log.json"
                     try:
@@ -1056,6 +1461,7 @@ class DailyAutopilot:
 
 
 AUTOPILOT = DailyAutopilot()
+SCHEDULER = AutoScheduler(ROOT, GATEWAY, AUTOPILOT, COLLECTOR)
 
 
 def _compare(value: Any, condition: dict[str, Any]) -> bool:
@@ -1108,15 +1514,24 @@ def _derive_indicators(indicators: dict[str, Any]) -> dict[str, Any]:
         actual = indicators.get(actual_key)
         consensus = indicators.get(consensus_key)
         if actual is not None and consensus is not None:
-            derived[target] = float(actual) - float(consensus)
+            actual_number, consensus_number = float(actual), float(consensus)
+            if not math.isfinite(actual_number) or not math.isfinite(consensus_number):
+                raise ValueError(f"Datos no válidos para calcular {target}.")
+            derived[target] = float(Decimal(str(actual_number)) - Decimal(str(consensus_number)))
+        else:
+            derived[target] = None
     return derived
 
 
 def _microstructure(asset: dict[str, Any], indicators: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     checks: list[dict[str, Any]] = []
     failures: list[str] = []
+    optional_fields = {"us10y_micro_bps", "us10y_change_bps", "us30y_change_bps", "wti_change_pct"}
     for rule in asset.get("microstructure", []):
         check = {key: value for key, value in rule.items() if key not in {"field", "label", "kind"}}
+        if indicators.get(rule["field"]) is None and rule["field"] in optional_fields:
+            checks.append({"label": rule["label"], "passed": None, "veto": False})
+            continue
         matched = _compare(indicators.get(rule["field"]), check)
         is_veto = rule.get("kind") == "veto" and matched
         passed = not matched if rule.get("kind") == "veto" else matched
@@ -1130,7 +1545,7 @@ def calculate_asset(ticker: str, indicators: dict[str, Any]) -> dict[str, Any]:
     asset = CONFIG["assets"][ticker]
     totals = {"us": 0, "partners": 0, "context": 0}
     matched_rules: list[dict[str, Any]] = []
-    for rule in asset.get("score_rules", []):
+    for rule in CONFIG["experimental_score_rules"][ticker]:
         if _rule_matches(rule, indicators):
             totals[rule["block"]] += rule["points"]
             matched_rules.append({"block": rule["block"], "label": rule["label"], "points": rule["points"]})
@@ -1142,6 +1557,15 @@ def calculate_asset(ticker: str, indicators: dict[str, Any]) -> dict[str, Any]:
     }
     score = sum(capped.values())
     vetoes = [rule["label"] for rule in asset.get("veto_rules", []) if _rule_matches(rule, indicators)]
+    def condition_fields(condition: dict[str, Any], default: str) -> set[str]:
+        if condition["op"] in {"all", "any"}:
+            return set().union(*(condition_fields(item, default) for item in condition["conditions"]))
+        return {condition.get("field", default)}
+
+    unverified_vetoes = [
+        rule["label"] for rule in asset.get("veto_rules", [])
+        if any(indicators.get(field) is None for field in condition_fields(rule["condition"], rule["field"]))
+    ]
     checks, failures = _microstructure(asset, indicators)
     vetoes.extend(check["label"] for check in checks if check["veto"])
     conflict = bool(indicators.get("macro_us_favorable")) and bool(indicators.get("macro_us_adverse"))
@@ -1162,6 +1586,7 @@ def calculate_asset(ticker: str, indicators: dict[str, Any]) -> dict[str, Any]:
             "raw_scores": totals,
             "state": state,
             "vetoes": [],
+            "unverified_vetoes": unverified_vetoes,
             "conflict": False,
             "matched_rules": matched_rules,
             "microstructure": checks,
@@ -1178,6 +1603,7 @@ def calculate_asset(ticker: str, indicators: dict[str, Any]) -> dict[str, Any]:
         "raw_scores": totals,
         "state": state,
         "vetoes": vetoes,
+        "unverified_vetoes": unverified_vetoes,
         "conflict": conflict,
         "matched_rules": matched_rules,
         "microstructure": checks,
@@ -1275,50 +1701,45 @@ def news_report() -> dict[str, Any]:
 
 @app.get("/api/live-analysis")
 def live_analysis() -> dict[str, Any]:
-    source_url = os.getenv("AUTO_INDICATORS_URL", "").strip()
-    source = "URL" if source_url else "auto_indicators.json"
+    now = EXECUTION._now_et()
+    market = MARKET.snapshot(now)
+    response = {
+        "source": "auto_indicators.json + Alpaca",
+        "updated_at": now.astimezone(ZoneInfo("Europe/Madrid")).isoformat(),
+        "market": market,
+        "quotes": market["symbols"],
+    }
     try:
-        if source_url:
-            request = urllib.request.Request(source_url, headers={"Accept": "application/json"})
-            with urllib.request.urlopen(request, timeout=15) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        else:
-            payload = json.loads((ROOT / "auto_indicators.json").read_text(encoding="utf-8"))
-        if isinstance(payload, dict) and isinstance(payload.get("indicators"), dict):
-            payload = payload["indicators"]
-        if not isinstance(payload, dict):
-            raise ValueError("La fuente debe contener un objeto JSON de indicadores.")
-        incomplete = [key for key, value in payload.items() if value is None]
-        if incomplete:
-            raise ValueError(f"Indicadores incompletos: {', '.join(incomplete[:8])}")
-        indicators = _derive_indicators(payload)
+        payload = AUTOMATIC._read_local_payload(now)
+        indicators = _derive_indicators(AUTOMATIC._validate_indicators(_with_live_indicators(payload, market)))
         results = {ticker: calculate_asset(ticker, indicators) for ticker in CONFIG["assets"]}
+        _market_results(results, market)
         selected = _recommend(results, indicators)
-        quotes = {}
-        connection = GATEWAY.status()
-        if connection.get("configured") and connection.get("paper"):
-            try:
-                quotes = GATEWAY.latest_quotes(list(CONFIG["assets"].keys()))
-            except Exception:
-                quotes = {}
+        blocked_reason = None
+        try:
+            AUTOMATIC._entry_indicators(now, market)
+        except (OSError, ValueError, RuntimeError) as error:
+            blocked_reason = str(error)
+            selected = None
+            for result in results.values():
+                if result["state"] != "En Veto":
+                    result["state"] = "Liquidez"
         return {
+            **response,
             "ok": True,
-            "source": source,
-            "updated_at": datetime.now(ZoneInfo("Europe/Madrid")).isoformat(),
             "assets": results,
             "recommended": selected,
             "recommendation_label": selected or "Liquidez",
-            "quotes": quotes,
+            "blocked_reason": blocked_reason,
+            "indicator_observation_dates": payload.get("indicator_observation_dates", {}),
         }
-    except Exception as error:
+    except (OSError, ValueError, RuntimeError) as error:
         return {
+            **response,
             "ok": False,
-            "source": source,
-            "updated_at": datetime.now(ZoneInfo("Europe/Madrid")).isoformat(),
             "assets": {},
             "recommended": None,
             "recommendation_label": "Liquidez",
-            "quotes": {},
             "error": str(error),
         }
 
@@ -1349,23 +1770,14 @@ def simulated_deposit(request: SimulatedDepositRequest) -> dict[str, Any]:
     return SIMULATED_ACCOUNT.deposit(request.amount_usd)
 
 
-@app.on_event("startup")
-async def start_execution_workers() -> None:
-    EXECUTION.start_worker()
-    AUTOMATIC.start_worker()
-    AUTOPILOT.start()
-
-
-@app.on_event("shutdown")
-async def stop_execution_workers() -> None:
-    await AUTOPILOT.stop()
-    await EXECUTION.stop_worker()
-    await AUTOMATIC.stop_worker()
-
-
 @app.get("/api/autopilot")
 def autopilot_status() -> dict[str, Any]:
     return AUTOPILOT.snapshot()
+
+
+@app.get("/api/collector")
+def collector_status() -> dict[str, Any]:
+    return COLLECTOR.snapshot()
 
 
 @app.get("/api/automatic")
@@ -1375,7 +1787,18 @@ def automatic_status() -> dict[str, Any]:
 
 @app.post("/api/automatic")
 def automatic_configure(request: AutomaticModeRequest) -> dict[str, Any]:
+    if not request.confirmed:
+        raise HTTPException(status_code=400, detail="Confirma el cambio de modo automático.")
     return AUTOMATIC.configure(request)
+
+
+@app.post("/api/macro-study/run-now", status_code=202)
+async def macro_study_run_now() -> dict[str, str]:
+    try:
+        await SCHEDULER.start_manual()
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "running"}
 
 
 @app.post("/api/automatic/run-now")

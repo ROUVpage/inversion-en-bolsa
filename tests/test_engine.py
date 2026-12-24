@@ -25,6 +25,7 @@ from app.main import (
     SimulatedAccountStore,
     SimulatedDepositRequest,
     AutomaticManager,
+    _derive_indicators,
     _news_report,
     calculate,
     calculate_asset,
@@ -74,7 +75,7 @@ class DecisionEngineTests(unittest.TestCase):
                     "us10y_micro_bps": 2,
                     "wti_change_pct": 0,
                 }))
-        self.assertEqual(result["assets"]["QLD"]["score_total"], 60)
+        self.assertEqual(result["assets"]["QLD"]["score_total"], 65)
         self.assertEqual(result["assets"]["QLD"]["state"], "Operable")
         self.assertEqual(result["recommended"], "QLD")
 
@@ -82,6 +83,13 @@ class DecisionEngineTests(unittest.TestCase):
         result = calculate(CalculateRequest(indicators={"cpi_pce_actual_pp": 0.2, "cpi_pce_consensus_pp": 0}))
         self.assertEqual(result["assets"]["QLD"]["score_total"], -100)
         self.assertEqual(result["assets"]["QLD"]["state"], "En Veto")
+
+    def test_missing_consensus_invalidates_old_surprise_and_veto_boundary_is_exact(self):
+        unknown = _derive_indicators({"cpi_pce_actual_pp": 0.5, "cpi_pce_surprise_pp": 0.2})
+        self.assertIsNone(unknown["cpi_pce_surprise_pp"])
+        known = _derive_indicators({"cpi_pce_actual_pp": 0.5, "cpi_pce_consensus_pp": 0.3})
+        self.assertEqual(known["cpi_pce_surprise_pp"], 0.2)
+        self.assertEqual(calculate_asset("QLD", known)["state"], "En Veto")
 
     def test_us_conflict_forces_zero_and_liquidity(self):
         result = calculate(CalculateRequest(indicators={"macro_us_favorable": True, "macro_us_adverse": True}))
@@ -97,13 +105,43 @@ class DecisionEngineTests(unittest.TestCase):
                     "uso_spread_pct": 0.03,
                 }))
         uso = result["assets"]["USO"]
-        self.assertEqual(uso["score_total"], 45)
+        self.assertEqual(uso["score_total"], 35)
         self.assertEqual(uso["microstructure_failures"], [])
 
     def test_kre_microstructure_veto_sets_minus_100(self):
         kre = calculate_asset("KRE", {"us10y_change_bps": 15.01})
         self.assertEqual(kre["score_total"], -100)
         self.assertEqual(kre["state"], "En Veto")
+
+    def test_experimental_score_and_unknown_optional_vetoes(self):
+        qld = calculate_asset("QLD", {
+            "qld_change_pct": 0.16, "qld_above_vwap": True, "cpi_pce_actual_pp": 0.3,
+        })
+        self.assertEqual(qld["score_total"], 100)
+        self.assertEqual(qld["state"], "Operable")
+        self.assertTrue(qld["unverified_vetoes"])
+        self.assertTrue(any(check["passed"] is None for check in qld["microstructure"]))
+        qld = calculate_asset("QLD", {
+            "qld_change_pct": 0.15, "qld_above_vwap": True, "cpi_pce_actual_pp": 0.31,
+        })
+        self.assertEqual(qld["score_total"], 35)
+        self.assertEqual(qld["state"], "Liquidez")
+
+    def test_experimental_scores_for_all_assets_and_existing_veto(self):
+        indicators = {
+            "qld_change_pct": 0.16, "qld_above_vwap": True,
+            "uso_change_pct": 0.1, "uso_above_vwap": True, "uso_spread_pct": 0.03,
+            "kre_change_pct": 0.21, "kre_above_vwap": True,
+            "tlt_change_pct": 0.1, "tlt_above_vwap": True,
+            "cpi_pce_actual_pp": 0.3, "hy_spread_change_bps": 0, "wti_fred_change_pct": 0.1,
+        }
+        for ticker in ("QLD", "USO", "KRE", "TLT"):
+            with self.subTest(ticker=ticker):
+                result = calculate_asset(ticker, indicators)
+                self.assertEqual(result["score_total"], 100)
+                self.assertEqual(result["state"], "Operable")
+        indicators["nfp_actual_k"] = -1
+        self.assertEqual(calculate_asset("QLD", indicators)["state"], "En Veto")
 
     def test_position_size_uses_stop_risk_and_order_confirmation(self):
         request = PreviewRequest(ticker="QLD", account_capital_usd=10000, risk_pct=1, entry_price=100)
@@ -210,7 +248,7 @@ class DecisionEngineTests(unittest.TestCase):
                 indicators=indicators, mode="paper", confirmed=True,
             ))
             self.assertTrue(result["started"])
-            self.assertEqual(result["active"]["score_total"], 60)
+            self.assertEqual(result["active"]["score_total"], 65)
             self.assertEqual(result["active"]["strategy"], "ORB")
 
     def test_alpaca_requests_use_valid_limit_market_and_oto_types(self):
@@ -335,7 +373,7 @@ class DecisionEngineTests(unittest.TestCase):
                 indicators=indicators, mode="paper", confirmed=True,
             ))
             self.assertTrue(result["started"])
-            self.assertEqual(result["active"]["score_total"], 60)
+            self.assertEqual(result["active"]["score_total"], 65)
             self.assertEqual(result["active"]["strategy"], "ORB")
 
 

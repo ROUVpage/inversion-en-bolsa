@@ -1,4 +1,6 @@
 .env
+.auto_scheduler.lock
+.finnhub_calendar_block.json
 .venv/
 __pycache__/
 *.py[cod]

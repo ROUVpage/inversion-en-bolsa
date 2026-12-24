@@ -1,0 +1,328 @@
+import asyncio
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
+
+from app.alpaca_client import AlpacaGateway, _MarketTimeoutAdapter
+from app.market_data import MarketData
+
+
+ET = ZoneInfo("America/New_York")
+NOW = datetime(2026, 12, 23, 10, 0, tzinfo=ET)
+SYMBOLS = ["QLD", "USO", "KRE", "TLT"]
+PREVIOUS_DAY = NOW.date() - timedelta(days=1)
+
+
+def stock_snapshot(now=NOW, bid=99.99, ask=100):
+    return SimpleNamespace(
+        latest_trade=SimpleNamespace(price=100.25, timestamp=now - timedelta(seconds=2)),
+        latest_quote=SimpleNamespace(bid_price=bid, ask_price=ask, timestamp=now - timedelta(seconds=1)),
+        daily_bar=SimpleNamespace(close=100, timestamp=now.replace(hour=0)),
+        previous_daily_bar=SimpleNamespace(close=98, timestamp=now.replace(day=22, hour=0)),
+    )
+
+
+def bars():
+    def bar(hour, minute, high, low, volume, vwap):
+        return SimpleNamespace(
+            timestamp=NOW.replace(hour=hour, minute=minute), high=high, low=low,
+            volume=volume, vwap=vwap,
+        )
+
+    return [
+        bar(9, 30, 101, 98, 1, 100),
+        bar(9, 44, 105, 95, 3, 102),
+        bar(9, 45, 999, 1, 2, 104),
+        bar(9, 59, 110, 97, 4, 106),
+        bar(10, 0, 1000, 1, 100, 1000),
+    ]
+
+
+class MarketDataTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.gateway = AlpacaGateway({"safety": {"paper_trading_default": True}})
+        self.client = MagicMock()
+        self.client.get_stock_snapshot.side_effect = lambda request: {
+            request.symbol_or_symbols: stock_snapshot()
+        }
+        self.client.get_stock_bars.side_effect = lambda request: SimpleNamespace(
+            data={request.symbol_or_symbols: bars()}
+        )
+        self.client_patch = patch.object(self.gateway, "_market_data_client", return_value=self.client)
+        self.client_patch.start()
+        self.addCleanup(self.client_patch.stop)
+        self.market = MarketData(self.gateway, SYMBOLS, 0.08)
+
+    async def test_updates_all_etfs_from_alpaca_with_intraday_vwap_and_opening_range(self):
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        snapshot = self.market.snapshot(NOW)
+        self.assertIsNone(snapshot["error"])
+        self.assertEqual(self.client.get_stock_snapshot.call_count, 4)
+        self.assertEqual(self.client.get_stock_bars.call_count, 4)
+        for ticker in SYMBOLS:
+            with self.subTest(ticker=ticker):
+                item = snapshot["symbols"][ticker]
+                self.assertEqual(item["last_price"], 100.25)
+                self.assertEqual(item["bid"], 99.99)
+                self.assertEqual(item["ask"], 100)
+                self.assertAlmostEqual(item["spread_pct"], 0.01)
+                self.assertAlmostEqual(item["vwap"], 103.8)
+                self.assertEqual((item["OR_High"], item["OR_Low"]), (105, 95))
+                self.assertEqual(item["previous_close"], 98)
+                self.assertTrue(item["or_complete"])
+                self.assertEqual(item["errors"], {})
+                self.assertTrue(self.market.eligible(ticker, NOW))
+        for call in self.client.get_stock_bars.call_args_list:
+            request = call.args[0]
+            self.assertEqual(request.start.replace(tzinfo=timezone.utc).astimezone(ET), NOW.replace(hour=9, minute=30))
+            self.assertEqual(request.end.replace(tzinfo=timezone.utc).astimezone(ET), NOW)
+
+    async def test_partial_failures_null_only_missing_data_and_do_not_reuse_old_quotes(self):
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+
+        def snapshots(request):
+            ticker = request.symbol_or_symbols
+            if ticker == "KRE":
+                raise RuntimeError("error de Alpaca")
+            return {ticker: stock_snapshot(bid=None if ticker == "QLD" else 99.8)}
+
+        def session_bars(request):
+            if request.symbol_or_symbols == "USO":
+                raise RuntimeError("barras no disponibles")
+            return SimpleNamespace(data={request.symbol_or_symbols: bars()})
+
+        self.client.get_stock_snapshot.side_effect = snapshots
+        self.client.get_stock_bars.side_effect = session_bars
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        symbols = self.market.snapshot(NOW)["symbols"]
+        self.assertIsNone(symbols["QLD"]["bid"])
+        self.assertEqual(symbols["QLD"]["ask"], 100)
+        self.assertIsNone(symbols["QLD"]["spread_pct"])
+        self.assertIsNone(symbols["KRE"]["last_price"])
+        self.assertIsNone(symbols["KRE"]["spread_pct"])
+        self.assertEqual(symbols["KRE"]["OR_High"], 105)
+        self.assertIsNone(symbols["USO"]["vwap"])
+        self.assertIn("barras no disponibles", symbols["USO"]["errors"]["bars"])
+        self.assertFalse(self.market.eligible("QLD", NOW))
+        self.assertFalse(self.market.eligible("KRE", NOW))
+        self.assertFalse(self.market.eligible("TLT", NOW))
+        self.assertGreater(symbols["TLT"]["spread_pct"], 0.08)
+
+        self.client.get_stock_snapshot.side_effect = lambda request: {request.symbol_or_symbols: stock_snapshot()}
+        self.client.get_stock_bars.side_effect = lambda request: SimpleNamespace(
+            data={request.symbol_or_symbols: bars()}
+        )
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        self.assertTrue(self.market.eligible("KRE", NOW))
+
+    async def test_stale_snapshot_and_invalid_quotes_are_safe(self):
+        self.client.get_stock_snapshot.side_effect = lambda request: {
+            request.symbol_or_symbols: stock_snapshot(bid=101, ask=100)
+        }
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        self.assertIsNone(self.market.snapshot(NOW)["symbols"]["QLD"]["spread_pct"])
+        self.assertFalse(self.market.eligible("QLD", NOW))
+        expired = self.market.snapshot(NOW + timedelta(seconds=31))
+        self.assertIn("caducado", expired["error"])
+        for item in expired["symbols"].values():
+            self.assertIsNone(item["last_price"])
+            self.assertIsNone(item["spread_pct"])
+            self.assertIsNone(item["vwap"])
+            self.assertIsNone(item["OR_High"])
+
+    async def test_stale_quote_is_rejected_even_after_a_new_refresh(self):
+        def stale(request):
+            result = stock_snapshot()
+            result.latest_quote.timestamp = NOW - timedelta(seconds=31)
+            return {request.symbol_or_symbols: result}
+
+        self.client.get_stock_snapshot.side_effect = stale
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        item = self.market.snapshot(NOW)["symbols"]["QLD"]
+        self.assertEqual(item["last_price"], 100.25)
+        self.assertIsNone(item["spread_pct"])
+        self.assertFalse(self.market.eligible("QLD", NOW))
+
+    async def test_paused_market_cannot_use_an_otherwise_fresh_snapshot(self):
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        self.market.pause("Fuera de sesión")
+        snapshot = self.market.snapshot(NOW)
+        self.assertFalse(snapshot["active"])
+        self.assertEqual(snapshot["error"], "Fuera de sesión")
+        self.assertIsNone(snapshot["symbols"]["QLD"]["spread_pct"])
+        self.assertFalse(self.market.eligible("QLD", NOW))
+
+    async def test_premarket_has_no_fabricated_regular_session_values(self):
+        now = NOW.replace(hour=8, minute=32)
+        self.client.get_stock_snapshot.side_effect = lambda request: {
+            request.symbol_or_symbols: stock_snapshot(now)
+        }
+        premarket_bars = [
+            SimpleNamespace(timestamp=now.replace(hour=4, minute=0), high=101, low=99, volume=1, vwap=100),
+            SimpleNamespace(timestamp=now.replace(minute=31), high=103, low=100, volume=3, vwap=102),
+            SimpleNamespace(timestamp=now, high=999, low=1, volume=99, vwap=999),
+        ]
+        self.client.get_stock_bars.side_effect = lambda request: SimpleNamespace(
+            data={request.symbol_or_symbols: premarket_bars}
+        )
+        await self.market.refresh(now, PREVIOUS_DAY)
+        self.assertEqual(self.client.get_stock_bars.call_count, 4)
+        request = self.client.get_stock_bars.call_args.args[0]
+        self.assertEqual(request.start.replace(tzinfo=timezone.utc).astimezone(ET), now.replace(hour=4, minute=0))
+        item = self.market.snapshot(now)["symbols"]["QLD"]
+        self.assertIsNone(item["vwap"])
+        self.assertAlmostEqual(item["score_vwap"], 101.5)
+        self.assertIsNone(item["OR_High"])
+        self.assertFalse(item["or_complete"])
+
+    async def test_previous_close_must_match_the_official_previous_session(self):
+        await self.market.refresh(NOW, NOW.date() - timedelta(days=2))
+        item = self.market.snapshot(NOW)["symbols"]["QLD"]
+        self.assertIsNone(item["previous_close"])
+        self.assertIn("previous_close", item["errors"])
+
+    async def test_missing_bar_vwap_does_not_discard_opening_range(self):
+        incomplete = bars()
+        incomplete[0].vwap = None
+        self.client.get_stock_bars.side_effect = lambda request: SimpleNamespace(
+            data={request.symbol_or_symbols: incomplete}
+        )
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        item = self.market.snapshot(NOW)["symbols"]["QLD"]
+        self.assertIsNone(item["vwap"])
+        self.assertEqual((item["OR_High"], item["OR_Low"]), (105, 95))
+        self.assertIn("VWAP", item["errors"]["bars"])
+
+    async def test_spread_limit_is_inclusive(self):
+        self.client.get_stock_snapshot.side_effect = lambda request: {
+            request.symbol_or_symbols: stock_snapshot(bid=0.9992, ask=1)
+        }
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        self.assertTrue(self.market.eligible("QLD", NOW))
+        self.client.get_stock_snapshot.side_effect = lambda request: {
+            request.symbol_or_symbols: stock_snapshot(bid=0.9991999, ask=1)
+        }
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        self.assertFalse(self.market.eligible("QLD", NOW))
+
+    async def test_live_analysis_blocks_missing_spread_without_new_network_requests(self):
+        from app.main import AUTOMATIC, live_analysis
+
+        self.client.get_stock_snapshot.side_effect = lambda request: {
+            request.symbol_or_symbols: stock_snapshot(bid=None if request.symbol_or_symbols == "QLD" else 99.99)
+        }
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        market = self.market.snapshot(NOW)
+        with Path("auto_indicators.example.json").open(encoding="utf-8") as file:
+            indicators = json.load(file)["indicators"]
+        payload = {"indicators": indicators, "updated_at_et": NOW.isoformat(), "veto_breaking_news": False,
+                   "indicator_observation_dates": {"cpi_pce_actual_pp": "2026-11-01"}}
+        report = {"updated_at_et": NOW.isoformat(), "veto_breaking_news": False,
+                  "rss_warnings": [], "alpaca_warning": None}
+
+        def asset(ticker, live_indicators):
+            self.assertAlmostEqual(live_indicators["qld_change_pct"], (100.25 / 98 - 1) * 100)
+            self.assertAlmostEqual(live_indicators["kre_change_pct"], (100.25 / 98 - 1) * 100)
+            self.assertAlmostEqual(live_indicators["uso_spread_pct"], 0.01)
+            self.assertFalse(live_indicators["uso_above_vwap"])
+            return {"ticker": ticker, "priority": SYMBOLS.index(ticker), "state": "Operable",
+                    "microstructure_failures": []}
+
+        with patch("app.main.MARKET", self.market), \
+             patch("app.main.EXECUTION._now_et", return_value=NOW), \
+             patch.object(AUTOMATIC, "_read_local_payload", return_value=payload), \
+             patch("app.main.COLLECTOR.report_result", return_value=report), \
+             patch("app.main.calculate_asset", side_effect=asset), \
+             patch("app.main.GATEWAY") as gateway:
+            result = live_analysis()
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["assets"]["QLD"]["state"], "Liquidez")
+        self.assertEqual(result["recommended"], "USO")
+        self.assertEqual(result["market"], market)
+        self.assertEqual(result["indicator_observation_dates"]["cpi_pce_actual_pp"], "2026-11-01")
+        gateway.latest_quotes.assert_not_called()
+        self.assertEqual(self.client.get_stock_snapshot.call_count, 4)
+
+    async def test_market_loop_recovers_after_a_refresh_error(self):
+        from app.main import AutomaticManager
+
+        manager = AutomaticManager()
+        with patch("app.main.EXECUTION._now_et", return_value=NOW), \
+             patch("app.main.GATEWAY.market_close_et", return_value=NOW.replace(hour=16)), \
+             patch("app.main.GATEWAY.previous_trading_day", return_value=PREVIOUS_DAY), \
+             patch("app.main.MARKET.refresh", side_effect=[RuntimeError("fallo"), None]) as refresh, \
+             patch.object(manager, "_tick") as tick, \
+             patch("app.main.asyncio.sleep", side_effect=[None, asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                await manager.run()
+        self.assertEqual(refresh.await_count, 2)
+        tick.assert_called_once()
+
+    async def test_missing_spread_blocks_both_paper_entry_phases(self):
+        from app.main import ExecutionManager
+
+        self.client.get_stock_snapshot.side_effect = lambda request: {
+            request.symbol_or_symbols: stock_snapshot(bid=None)
+        }
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        manager = ExecutionManager()
+        manager.state = {
+            "ticker": "QLD", "phase1": {}, "phase2": {}, "entry_orders": [],
+            "position_qty": 0, "phase2_processed": False,
+        }
+        with patch("app.main.MARKET", self.market), \
+             patch.object(manager, "_now_et", return_value=NOW), \
+             patch.object(manager, "_submit_buy") as submit:
+            manager._paper_phase1()
+            self.assertEqual(manager.state["phase1"]["status"], "LIQUIDEZ")
+            manager._paper_phase2(NOW)
+        self.assertEqual(manager.state["phase2"]["status"], "LIQUIDEZ")
+        submit.assert_not_called()
+
+    async def test_market_loop_stops_at_early_session_cutoff(self):
+        from app.main import AutomaticManager
+
+        now = NOW.replace(hour=12, minute=52)
+        manager = AutomaticManager()
+        with patch("app.main.EXECUTION._now_et", return_value=now), \
+             patch("app.main.GATEWAY.market_close_et", return_value=now.replace(hour=13, minute=0)), \
+             patch("app.main.GATEWAY.previous_trading_day", return_value=PREVIOUS_DAY), \
+             patch("app.main.MARKET.refresh") as refresh, \
+             patch("app.main.asyncio.sleep", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await manager.run()
+        refresh.assert_not_called()
+        self.assertEqual(manager.state["last_status"], "LIQUIDEZ")
+
+
+class MarketTransportTests(unittest.TestCase):
+    def test_live_indicators_use_etf_prices_and_premarket_vwap_without_rounding_thresholds(self):
+        from app.main import _with_live_indicators
+
+        symbols = {
+            ticker: {"last_price": price, "previous_close": 100, "score_vwap": 100, "spread_pct": 0.02}
+            for ticker, price in (("QLD", 100.15), ("KRE", 100.2), ("USO", 100.1), ("TLT", 99.9))
+        }
+        indicators = _with_live_indicators({"indicators": {}}, {"symbols": symbols})["indicators"]
+        self.assertEqual(indicators["qld_change_pct"], 0.15)
+        self.assertEqual(indicators["kre_change_pct"], 0.2)
+        self.assertTrue(indicators["uso_above_vwap"])
+        self.assertFalse(indicators["tlt_above_vwap"])
+        symbols["USO"]["score_vwap"] = None
+        self.assertIsNone(_with_live_indicators({}, {"symbols": symbols})["uso_above_vwap"])
+
+    def test_market_transport_uses_a_bounded_timeout(self):
+        adapter = _MarketTimeoutAdapter()
+        with patch("requests.adapters.HTTPAdapter.send") as send:
+            adapter.send(object(), timeout=None)
+            self.assertEqual(send.call_args.kwargs["timeout"], (2, 2))
+            adapter.send(object(), timeout=8)
+            self.assertEqual(send.call_args.kwargs["timeout"], 8)
+
+
+if __name__ == "__main__":
+    unittest.main()

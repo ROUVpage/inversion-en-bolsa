@@ -25,30 +25,13 @@ function formatNumber(value, digits = 2) {
   return new Intl.NumberFormat('es-ES', { maximumFractionDigits: digits }).format(value);
 }
 
-function pairedMadridTime(etTime) {
-  const [hours, minutes, seconds] = etTime.split(':').map(Number);
-  const target = etTarget(new Date(), hours, minutes, seconds);
-  const madrid = new Intl.DateTimeFormat('es-ES', {
-    timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-  }).format(target);
-  return `${etTime} ET / ${madrid} Madrid`;
-}
-
-function updateExecutionTimes() {
-  if (!state.config) return;
-  const schedule = state.config.execution;
-  $('#phase1-clock').textContent = pairedMadridTime(schedule.premarket_entry_time_et);
-  $('#phase2-clock').textContent = pairedMadridTime(schedule.orb_confirm_time_et);
-  $('#execution-times').textContent = `APERTURA ${pairedMadridTime(schedule.regular_open_et)} · CIERRE ${pairedMadridTime(schedule.hard_exit_et)}`;
-}
-
 function setView(name) {
   $$('.view').forEach((view) => view.classList.toggle('active', view.id === `view-${name}`));
   $$('.nav-link').forEach((button) => button.classList.toggle('active', button.dataset.view === name));
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-function renderAssets(results = null, pending = false, quotes = {}) {
+function renderAssets(results = null, pending = false, quotes = {}, observationDates = {}) {
   const assets = state.config.assets;
   const entries = Object.entries(assets);
   const host = $('#asset-grid');
@@ -61,12 +44,20 @@ function renderAssets(results = null, pending = false, quotes = {}) {
     const scoreDisplay = pending ? '—' : (score == null ? '0' : (score < 0 ? '−100' : String(score)));
     const width = pending ? 0 : Math.max(0, Math.min(score ?? 0, 100));
     const vetoLabel = result?.vetoes?.[0] || '';
+    const market = quotes[ticker];
+    const fredKey = ticker === 'KRE' ? 'hy_spread_change_bps' : ticker === 'USO' ? 'wti_fred_change_pct' : 'cpi_pce_actual_pp';
+    const fredDate = observationDates?.[fredKey];
+    const fredPeriod = typeof fredDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fredDate) ? fredDate : null;
+    const marketValue = (value, digits = 2) => Number.isFinite(value) ? formatNumber(value, digits) : '—';
     return `<article class="asset-card ${result?.ticker === state.latest?.recommended ? 'is-recommended' : ''} ${stateName === 'En Veto' ? 'is-veto' : ''}">
       <div class="asset-top"><div class="ticker-name"><strong>${ticker}</strong><small>${asset.name}</small></div><span class="priority">${asset.priority}.º</span></div>
       <div class="asset-top"><span class="state-tag ${stateClass}">${stateName}</span>${result?.ticker === state.latest?.recommended ? '<span class="soft-tag">SELECCIÓN</span>' : ''}</div>
-      <div class="score-row"><div class="score-value">${scoreDisplay}<span> / 100</span></div><div class="score-caption">${result ? `US ${result.scores.us} · Socios ${result.scores.partners} · Contexto ${result.scores.context}` : 'sin evaluar'}</div></div>
+      <div class="score-row"><div class="score-value">${scoreDisplay}<span> / 100</span></div><div class="score-caption">${result ? `Impulso ${result.scores.us} · VWAP ${result.scores.partners} · FRED ${result.scores.context}` : 'sin evaluar'}</div></div>
       <div class="score-track"><div class="score-fill ${fillClass}" style="width:${width}%"></div></div>
-      <div class="card-foot"><span>${quotes?.[ticker] ? `Bid ${formatNumber(quotes[ticker].bid)} · Ask ${formatNumber(quotes[ticker].ask)}` : (result?.conflict ? 'Conflicto → score 0' : vetoLabel ? 'Veto automático' : result?.microstructure_failures?.length ? 'Filtro pendiente' : 'Retorno guía')}</span><b>${vetoLabel || asset.expected_return}</b></div>
+      <div class="card-foot"><span>${market ? `Bid ${marketValue(market.bid)} · Ask ${marketValue(market.ask)}` : (result?.conflict ? 'Conflicto → score 0' : vetoLabel ? 'Veto automático' : result?.microstructure_failures?.length ? 'Filtro pendiente' : 'Retorno guía')}</span><b>${vetoLabel || asset.expected_return}</b></div>
+      ${market ? `<div class="card-foot"><span>Último ${marketValue(market.last_price)} · Spread ${marketValue(market.spread_pct, 4)}%</span></div><div class="card-foot"><span>VWAP puntuación ${marketValue(market.score_vwap)} · OR ${marketValue(market.OR_Low)}–${marketValue(market.OR_High)}${market.or_complete ? '' : ' (parcial)'}</span></div>` : ''}
+      ${fredPeriod ? `<div class="card-foot"><span>FRED: periodo observado ${fredPeriod}</span></div>` : ''}
+      ${result?.unverified_vetoes?.length ? `<div class="card-foot"><span>Vetos sin datos: ${result.unverified_vetoes.join(', ')}</span></div>` : ''}
     </article>`;
   }).join('');
 }
@@ -104,13 +95,13 @@ function collectIndicators() {
 
 function renderMicrostructure(results) {
   const allChecks = Object.entries(results).flatMap(([ticker, result]) => result.microstructure.map((check) => ({ ticker, ...check })));
-  $('#micro-summary').innerHTML = allChecks.length ? allChecks.map((check) => `<div class="micro-row"><span class="micro-status ${check.passed ? 'pass' : check.veto ? 'fail' : 'pending'}">${check.passed ? '✓' : check.veto ? '!' : '×'}</span><span><b>${check.ticker}</b> · ${check.label}</span></div>`).join('') : '<p>No hay filtros configurados.</p>';
+  $('#micro-summary').innerHTML = allChecks.length ? allChecks.map((check) => `<div class="micro-row"><span class="micro-status ${check.passed ? 'pass' : check.veto ? 'fail' : 'pending'}">${check.passed == null ? '?' : check.passed ? '✓' : check.veto ? '!' : '×'}</span><span><b>${check.ticker}</b> · ${check.label}${check.passed == null ? ' (sin datos)' : ''}</span></div>`).join('') : '<p>No hay filtros configurados.</p>';
 }
 
 async function calculate() {
   const result = await api('/api/calculate', {
     method: 'POST',
-    body: JSON.stringify({ indicators: collectIndicators(), fomc_mode: $('#fomc-toggle').checked }),
+    body: JSON.stringify({ indicators: collectIndicators() }),
   });
   state.latest = result;
   $('#eval-time').textContent = `${result.evaluation_time.slice(0, 5)} ET`;
@@ -151,30 +142,38 @@ async function refreshLiveAnalysis() {
     const result = await api('/api/live-analysis');
     const status = $('#live-analysis-status');
     const updated = $('#live-analysis-updated');
+    const marketErrors = Object.entries(result.market?.symbols || {}).flatMap(([ticker, item]) =>
+      Object.values(item.errors || {}).map((error) => `${ticker}: ${error}`));
+    $('#market-data-status').textContent = [result.market?.error, ...marketErrors].filter(Boolean).join(' · ');
     if (!result.ok) {
       status.textContent = `Análisis pausado: ${result.error}`;
       $('#live-analysis-indicator')?.classList.add('error');
+      $('#live-analysis-indicator').title = status.textContent;
       updated.textContent = result.source;
       $('#recommended-ticker').textContent = 'LIQUIDEZ';
       $('#recommendation-detail').textContent = 'La fuente no está completa. Completa los indicadores para iniciar el análisis.';
-      renderAssets(null, true);
+      renderAssets(null, true, result.quotes || {});
       $('#micro-summary').innerHTML = '<p>Microestructura pendiente hasta que la fuente macro esté completa.</p>';
       return;
     }
     $('#live-analysis-indicator')?.classList.remove('error');
-    status.textContent = `Análisis continuo activo · ${result.source}`;
-    updated.textContent = `Actualizado ${new Date(result.updated_at).toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+    status.textContent = result.blocked_reason ? `LIQUIDEZ: ${result.blocked_reason}` : `Análisis continuo activo · ${result.source}`;
+    $('#live-analysis-indicator').title = status.textContent;
+    updated.textContent = result.market?.updated_at_et
+      ? `Mercado ${new Date(result.market.updated_at_et).toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+      : 'Mercado pendiente';
     state.latest = result;
     $('#recommended-ticker').textContent = result.recommended || 'LIQUIDEZ';
     const selected = result.recommended ? result.assets[result.recommended] : null;
     $('#recommendation-detail').textContent = selected
       ? `${selected.name} · score ${selected.score_total}/100 · filtros sujetos a datos actualizados.`
       : 'La fuente actual no permite una entrada operable. Mantener liquidez.';
-    renderAssets(result.assets, false, result.quotes || {});
+    renderAssets(result.assets, false, result.quotes || {}, result.indicator_observation_dates || {});
     renderMicrostructure(result.assets);
   } catch (error) {
     $('#live-analysis-status').textContent = `Análisis continuo sin respuesta: ${error.message}`;
     $('#live-analysis-indicator')?.classList.add('error');
+    $('#live-analysis-indicator').title = $('#live-analysis-status').textContent;
   }
 }
 
@@ -331,7 +330,6 @@ function renderClock() {
   $('#clock-madrid').textContent = format('Europe/Madrid', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
   $('#date-madrid').textContent = format('Europe/Madrid', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
   updateCountdown(now);
-  updateExecutionTimes();
 }
 
 function etTarget(now, hour, minute, second) {
@@ -350,10 +348,9 @@ function etTarget(now, hour, minute, second) {
 }
 
 function updateCountdown(now) {
-  const fomc = $('#fomc-toggle').checked;
   const schedule = [
     { label: 'Datos económicos · 08:30 ET', time: [8, 30, 0] },
-    { label: fomc ? 'Evaluación FOMC · 14:05 ET' : 'Apertura · 09:30:05 ET', time: fomc ? [14, 5, 0] : [9, 30, 5] },
+    { label: 'Apertura · 09:30:05 ET', time: [9, 30, 5] },
     { label: 'Cierre obligatorio · 15:52 ET', time: [15, 52, 0] },
   ];
   let next = schedule.map((event) => ({ ...event, target: etTarget(now, ...event.time) })).find((event) => event.target > now);
@@ -367,7 +364,7 @@ function updateCountdown(now) {
   const seconds = String(remaining % 60).padStart(2, '0');
   $('#countdown').textContent = `${hours}:${minutes}:${seconds}`;
   $('#next-event').textContent = next.label;
-  $('#eval-time').textContent = `${fomc ? '14:05:00' : '09:30:05'} ET`;
+  $('#eval-time').textContent = '09:30:05 ET';
   const marketTime = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
   const [hoursNow, minutesNow] = marketTime.split(':').map(Number);
   const marketMinute = hoursNow * 60 + minutesNow;
@@ -379,6 +376,17 @@ async function loadAutopilotStatus() {
     const status = await api('/api/autopilot');
     $('#autopilot-state').textContent = status.status || 'ESPERANDO 07:45 ET';
     $('#autopilot-next').textContent = `Próxima tarea: ${status.next_task || '--'}`;
+    const studyTime = status.daily_study_at_et ? new Date(status.daily_study_at_et) : null;
+    const studyTimes = studyTime ? ` · ET ${studyTime.toLocaleString('es-ES', { timeZone: 'America/New_York' })} · Madrid ${studyTime.toLocaleString('es-ES', { timeZone: 'Europe/Madrid' })}` : '';
+    $('#daily-study-status').textContent = `Estudio diario: ${status.daily_study_status || 'pendiente'}${studyTimes}${status.daily_study_error ? ` · ${status.daily_study_error}` : ''}`;
+    const manualTime = status.manual_study_at_et ? new Date(status.manual_study_at_et) : null;
+    const manualTimes = manualTime ? ` · ET ${manualTime.toLocaleString('es-ES', { timeZone: 'America/New_York' })} · Madrid ${manualTime.toLocaleString('es-ES', { timeZone: 'Europe/Madrid' })}` : '';
+    $('#manual-study-status').textContent = `Estudio manual: ${status.manual_study_status || 'sin ejecutar'}${manualTimes}${status.manual_study_error ? ` · ${status.manual_study_error}` : ''}`;
+    $('#macro-study-now').disabled = status.manual_study_status === 'running';
+    $('#autopilot-mode').textContent = status.auto_trade_enabled ? 'Órdenes automáticas: HABILITADAS' : 'Órdenes y stops automáticos: DESHABILITADOS';
+    if (!status.auto_trade_enabled && status.simulated_scores) {
+      $('#autopilot-mode').textContent += ` · Score simulado: ${Object.entries(status.simulated_scores).map(([ticker, score]) => `${ticker} ${score}`).join(' · ')}`;
+    }
     $('#autopilot-times').textContent = status.market_time_et && status.market_time_madrid
       ? `ET ${new Date(status.market_time_et).toLocaleTimeString('es-ES', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', second: '2-digit' })} · CET ${new Date(status.market_time_madrid).toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
       : 'ET / CET';
@@ -387,37 +395,39 @@ async function loadAutopilotStatus() {
   }
 }
 
-async function loadAutomaticStatus() {
+async function loadCollectorStatus() {
+  const label = $('#collector-state');
   try {
-    const status = await api('/api/automatic');
-    $('#automatic-toggle').checked = Boolean(status.enabled);
-    $('#automatic-capital').value = status.capital_usd;
-    $('#automatic-source').textContent = `Fuente: ${status.source}${status.last_session ? ` · última sesión ${status.last_session}` : ''}`;
-    const evaluation = status.last_evaluation_at ? ` · última evaluación ${new Date(status.last_evaluation_at).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : '';
-    $('#automatic-status-text').textContent = status.last_error ? `${status.last_status}: ${status.last_error}${evaluation}` : `${status.last_status}${evaluation}`;
+    const status = await api('/api/collector');
+    label.textContent = `RECOLECTOR: ${status.active ? 'ACTIVO' : 'PAUSADO'}`;
+    label.classList.toggle('paused', !status.active);
+    $('#collector-read').textContent = `Última lectura de auto_indicators.json: ${status.last_read_at ? new Date(status.last_read_at).toLocaleString('es-ES') : '--'}`;
+    $('#collector-news').textContent = `Nuevos en la última lectura · RSS: ${status.rss_new ?? '--'} · Alpaca: ${status.alpaca_new ?? '--'} · Fuentes: ${(status.sources_ok || []).length} correctas / ${(status.sources_failed || []).length} fallidas`;
+    $('#collector-error').textContent = [status.error, ...(status.rss_warnings || []), status.alpaca_warning].filter(Boolean).join(' · ');
   } catch (error) {
-    $('#automatic-status-text').textContent = error.message;
+    label.textContent = 'RECOLECTOR: PAUSADO';
+    label.classList.add('paused');
+    $('#collector-error').textContent = `Estado no disponible: ${error.message}`;
   }
 }
 
-async function loadNewsReport() {
-  const status = $('#news-report-status');
-  const output = $('#news-report-output');
-  status.textContent = 'Consultando noticias Alpaca…';
+async function loadAutomaticStatus() {
   try {
-    const report = await api('/api/news-report');
-    status.textContent = `${report.article_count} artículos · ${report.disclaimer}`;
-    const tickerCards = Object.entries(report.tickers).map(([ticker, data]) => {
-      const evidence = data.evidence.slice(0, 3).map((item) => item.url
-        ? `<a href="${item.url}" target="_blank" rel="noopener noreferrer">${item.headline || 'Noticia'}</a>`
-        : `<span>${item.headline || 'Noticia'}</span>`).join('');
-      return `<article class="news-ticker-card"><header><strong>${ticker}</strong><span class="news-tone ${data.tone.toLowerCase()}">${data.tone}</span></header><small>${data.article_count} artículos · +${data.positive_signals} / −${data.negative_signals}</small><div class="news-evidence">${evidence || '<span>Sin evidencia vinculada</span>'}</div></article>`;
-    }).join('');
-    const flags = Object.entries(report.suggested_qualitative_flags).map(([key, value]) => `<span class="news-flag ${value ? 'active' : ''}">${key}: ${value ? 'sí' : 'no'}</span>`).join('');
-    output.innerHTML = `<div class="news-ticker-grid">${tickerCards}</div><div class="news-flags"><p class="eyebrow">SEÑALES CUALITATIVAS SUGERIDAS</p>${flags}</div>`;
+    const status = await api('/api/automatic');
+    state.automatic = status;
+    const button = $('#automatic-switch');
+    button.disabled = false;
+    button.textContent = status.enabled ? 'Desactivar modo automático' : 'Activar modo automático';
+    $('#automatic-source').textContent = `Fuente: ${status.source}${status.last_session ? ` · última sesión ${status.last_session}` : ''}`;
+    const evaluation = status.last_evaluation_at ? ` · última evaluación ${new Date(status.last_evaluation_at).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : '';
+    const mode = status.enabled ? 'Entradas automáticas activadas' : 'Entradas automáticas desactivadas';
+    const safety = status.auto_trade_enabled ? '' : ' · AUTO_TRADE_ENABLED=false: órdenes y stops bloqueados';
+    const lastStatus = ['Armado', 'Detenido', 'Nuevas entradas desactivadas'].includes(status.last_status) ? '' : ` · ${status.last_status}`;
+    $('#automatic-status-text').textContent = `${mode}${safety}${lastStatus}${status.last_error ? ` · ${status.last_error}` : ''}${evaluation}`;
   } catch (error) {
-    status.textContent = error.message;
-    output.innerHTML = '';
+    state.automatic = null;
+    $('#automatic-switch').disabled = true;
+    $('#automatic-status-text').textContent = error.message;
   }
 }
 
@@ -505,7 +515,6 @@ function attachEvents() {
     $('#micro-summary').innerHTML = '<p>Calcula los datos para comprobar los filtros de cada ETF.</p>';
   });
   ['library-search', 'country-filter', 'block-filter', 'impact-filter'].forEach((id) => $(`#${id}`).addEventListener(id === 'library-search' ? 'input' : 'change', renderLibrary));
-  $('#fomc-toggle').addEventListener('change', updateCountdown.bind(null, new Date()));
   $('#order-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     try {
@@ -533,26 +542,39 @@ function attachEvents() {
     },
   }));
   $('#account-refresh').addEventListener('click', loadAccountSummary);
-  $('#news-report-refresh')?.addEventListener('click', loadNewsReport);
-  $('#automatic-run-now').addEventListener('click', async () => {
-    try {
-      const status = await api('/api/automatic/run-now', { method: 'POST' });
-      $('#automatic-status-text').textContent = status.last_status;
-      showToast(status.last_error || status.last_status);
-      await loadExecution();
-    } catch (error) {
-      showToast(error.message, true);
-    }
+  $('#automatic-switch').addEventListener('click', () => {
+    if (!state.automatic) return;
+    const enabled = !state.automatic.enabled;
+    const safety = state.automatic.auto_trade_enabled
+      ? 'El bloqueo global permite órdenes Paper; las demás salvaguardas siguen vigentes.'
+      : 'AUTO_TRADE_ENABLED=false: no se enviarán órdenes ni se gestionarán stops.';
+    const copy = enabled
+      ? `Se permitirán nuevas evaluaciones de entrada. ${safety}`
+      : `Se bloquearán nuevas entradas. ${state.automatic.auto_trade_enabled ? 'Se solicitará cancelar las compras automáticas pendientes y continuará la protección existente.' : 'Las órdenes ya enviadas no se cancelarán ni se gestionarán stops mientras el bloqueo global esté activo.'} ${safety}`;
+    showConfirm({
+      title: enabled ? 'Activar modo automático' : 'Desactivar modo automático',
+      copy,
+      confirmLabel: enabled ? 'Activar' : 'Desactivar',
+      danger: !enabled,
+      action: async () => {
+        try {
+          await api('/api/automatic', { method: 'POST', body: JSON.stringify({ enabled, confirmed: true }) });
+          showToast(enabled ? 'Modo automático activado.' : 'Nuevas entradas automáticas desactivadas.');
+        } finally {
+          await loadAutomaticStatus();
+        }
+      },
+    });
   });
-  $('#automatic-save').addEventListener('click', async () => {
+  $('#macro-study-now').addEventListener('click', async () => {
+    const button = $('#macro-study-now');
+    button.disabled = true;
     try {
-      const status = await api('/api/automatic', {
-        method: 'POST',
-        body: JSON.stringify({ enabled: $('#automatic-toggle').checked, capital_usd: Number($('#automatic-capital').value), eur_per_usd: 0.92 }),
-      });
-      $('#automatic-status-text').textContent = status.last_status;
-      showToast(status.enabled ? 'Modo automático armado. Solo se abrirán posiciones Paper.' : 'Modo automático detenido.');
+      await api('/api/macro-study/run-now', { method: 'POST' });
+      showToast('Estudio macroeconómico iniciado.');
+      await loadAutopilotStatus();
     } catch (error) {
+      button.disabled = false;
       showToast(error.message, true);
     }
   });
@@ -601,16 +623,17 @@ async function init() {
     renderClock();
     setInterval(renderClock, 1000);
     await loadStatus();
-    await loadNewsReport();
     await loadAutomaticStatus();
     await loadAutopilotStatus();
+    await loadCollectorStatus();
     setInterval(loadAutopilotStatus, 5000);
+    setInterval(loadAutomaticStatus, 30000);
+    setInterval(loadCollectorStatus, 5000);
     await loadAccountSummary();
     await loadTracker();
     await refreshLiveAnalysis();
-    setInterval(refreshLiveAnalysis, 5000);
+    setInterval(refreshLiveAnalysis, 4000);
     setInterval(loadStatus, 30000);
-    setInterval(loadNewsReport, 60000);
     setInterval(loadAccountSummary, 30000);
     setInterval(loadTracker, 15000);
   } catch (error) {

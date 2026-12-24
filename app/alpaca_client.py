@@ -1,14 +1,23 @@
 from __future__ import annotations
 
 import os
+import threading
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
 
 load_dotenv()
+
+
+class _MarketTimeoutAdapter(HTTPAdapter):
+    def send(self, request: Any, **kwargs: Any) -> Any:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = (2, 2)
+        return super().send(request, **kwargs)
 
 
 class AlpacaGateway:
@@ -20,6 +29,7 @@ class AlpacaGateway:
         self.data_feed = os.getenv("ALPACA_DATA_FEED", "iex").strip().lower()
         self._client: Any | None = None
         self._data_client: Any | None = None
+        self._data_client_lock = threading.Lock()
 
     def status(self) -> dict[str, Any]:
         configured = bool(self.api_key and self.secret_key)
@@ -77,12 +87,15 @@ class AlpacaGateway:
     def _market_data_client(self) -> Any:
         if not self.api_key or not self.secret_key:
             raise RuntimeError("Configura ALPACA_API_KEY y ALPACA_SECRET_KEY para consultar mercado.")
-        if self._data_client is None:
-            try:
-                from alpaca.data.historical import StockHistoricalDataClient
-            except ImportError as error:
-                raise RuntimeError("alpaca-py no está instalado en este entorno.") from error
-            self._data_client = StockHistoricalDataClient(self.api_key, self.secret_key)
+        with self._data_client_lock:
+            if self._data_client is None:
+                try:
+                    from alpaca.data.historical import StockHistoricalDataClient
+                except ImportError as error:
+                    raise RuntimeError("alpaca-py no está instalado en este entorno.") from error
+                self._data_client = StockHistoricalDataClient(self.api_key, self.secret_key)
+                # alpaca-py does not expose a timeout for its market-data session.
+                self._data_client._session.mount("https://", _MarketTimeoutAdapter())
         return self._data_client
 
     def _data_feed_value(self) -> Any:
@@ -145,6 +158,36 @@ class AlpacaGateway:
         )
         return float(response[ticker].price)
 
+    def market_snapshot(self, ticker: str) -> Any:
+        from alpaca.data.requests import StockSnapshotRequest
+
+        response = self._market_data_client().get_stock_snapshot(
+            StockSnapshotRequest(symbol_or_symbols=ticker, feed=self._data_feed_value())
+        )
+        return response[ticker]
+
+    def regular_session_bars(self, ticker: str, now: datetime) -> list[Any]:
+        return self._session_bars(ticker, now, 9, 30)
+
+    def premarket_session_bars(self, ticker: str, now: datetime) -> list[Any]:
+        return self._session_bars(ticker, now, 4, 0)
+
+    def _session_bars(self, ticker: str, now: datetime, hour: int, minute: int) -> list[Any]:
+        from alpaca.data.requests import StockBarsRequest
+        from alpaca.data.timeframe import TimeFrame
+
+        now = now.astimezone(ZoneInfo("America/New_York"))
+        start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if now <= start:
+            return []
+        response = self._market_data_client().get_stock_bars(
+            StockBarsRequest(
+                symbol_or_symbols=ticker, start=start, end=now,
+                timeframe=TimeFrame.Minute, feed=self._data_feed_value(),
+            )
+        )
+        return response.data.get(ticker, [])
+
     def opening_range_bars(self, ticker: str, trading_day: date) -> list[dict[str, float]]:
         from alpaca.data.requests import StockBarsRequest
         from alpaca.data.timeframe import TimeFrame
@@ -175,6 +218,29 @@ class AlpacaGateway:
             GetCalendarRequest(start=trading_day, end=trading_day)
         )
         return any(session.date == trading_day for session in calendar)
+
+    def market_close_et(self, trading_day: date) -> datetime | None:
+        from alpaca.trading.requests import GetCalendarRequest
+
+        calendar = self._trading_client().get_calendar(
+            GetCalendarRequest(start=trading_day, end=trading_day)
+        )
+        session = next((item for item in calendar if item.date == trading_day), None)
+        if session is None:
+            return None
+        close = session.close
+        market_tz = ZoneInfo("America/New_York")
+        if close.tzinfo is None:
+            close = close.replace(tzinfo=market_tz)
+        return close.astimezone(market_tz)
+
+    def previous_trading_day(self, trading_day: date) -> date | None:
+        from alpaca.trading.requests import GetCalendarRequest
+
+        calendar = self._trading_client().get_calendar(
+            GetCalendarRequest(start=trading_day - timedelta(days=14), end=trading_day - timedelta(days=1))
+        )
+        return max((session.date for session in calendar if session.date < trading_day), default=None)
 
     def _order_summary(self, order: Any) -> dict[str, Any]:
         summary = {
