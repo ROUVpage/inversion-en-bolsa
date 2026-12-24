@@ -147,6 +147,28 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(item["spread_pct"])
         self.assertFalse(self.market.eligible("QLD", NOW))
 
+    async def test_trade_diagnostics_distinguish_missing_invalid_and_stale(self):
+        def snapshots(request):
+            ticker = request.symbol_or_symbols
+            result = stock_snapshot()
+            if ticker == "QLD":
+                result.latest_trade = None
+            elif ticker == "USO":
+                result.latest_trade.timestamp = NOW.replace(tzinfo=None)
+            elif ticker == "KRE":
+                result.latest_trade.timestamp = NOW - timedelta(seconds=90)
+            return {ticker: result}
+
+        self.client.get_stock_snapshot.side_effect = snapshots
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        symbols = self.market.snapshot(NOW)["symbols"]
+        self.assertIn("sin precio", symbols["QLD"]["errors"]["trade"])
+        self.assertIn("sin fecha", symbols["USO"]["errors"]["trade"])
+        self.assertIn("caducada", symbols["KRE"]["errors"]["trade"])
+        self.assertIn("máximo 30", symbols["KRE"]["errors"]["trade"])
+        self.assertIsNone(symbols["KRE"]["last_price"])
+        self.assertIsNotNone(symbols["TLT"]["last_price"])
+
     async def test_paused_market_cannot_use_an_otherwise_fresh_snapshot(self):
         await self.market.refresh(NOW, PREVIOUS_DAY)
         self.market.pause("Fuera de sesión")

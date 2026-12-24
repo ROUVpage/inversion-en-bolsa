@@ -75,8 +75,16 @@ class MarketData:
             if price is not None and _fresh(trade_time, checked_at):
                 result["last_price"] = price
                 result["trade_at"] = trade_time.isoformat()
+            elif price is None:
+                errors["trade"] = "Última operación sin precio válido o no disponible."
+            elif trade_time is None:
+                errors["trade"] = "Última operación sin fecha válida con zona horaria."
             else:
-                errors["trade"] = "Última operación ausente, inválida o caducada."
+                age = (checked_at - trade_time).total_seconds()
+                errors["trade"] = (
+                    f"Última operación caducada o con fecha futura: edad {age:.1f} segundos "
+                    f"(máximo {MAX_DATA_AGE_SECONDS}; tolerancia futura 5 segundos)."
+                )
 
             quote = getattr(snapshot, "latest_quote", None)
             quote_time = _timestamp(getattr(quote, "timestamp", None))
@@ -196,7 +204,7 @@ class MarketData:
                 if stale or not _fresh(_timestamp(timestamp), now):
                     for key in fields:
                         item[key] = None
-                    item["errors"][field] = "Dato ausente o caducado."
+                    item["errors"].setdefault(field, "Dato ausente o caducado.")
             if stale:
                 item.update({"vwap": None, "score_vwap": None, "OR_High": None, "OR_Low": None,
                              "or_complete": False, "previous_close": None})
