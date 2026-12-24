@@ -31,17 +31,17 @@ function setView(name) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-function renderAssets(results = null, pending = false, quotes = {}, observationDates = {}) {
+function renderAssets(results = null, pending = false, quotes = {}, observationDates = {}, unavailable = {}, calculatedAt = null) {
   const assets = state.config.assets;
   const entries = Object.entries(assets);
   const host = $('#asset-grid');
   host.innerHTML = entries.map(([ticker, asset]) => {
     const result = results?.[ticker];
     const score = result?.score_total;
-    const stateName = pending ? 'Datos pendientes' : (result?.state ?? 'Liquidez');
+    const stateName = pending || unavailable[ticker] ? 'Datos pendientes' : (result?.state ?? 'Liquidez');
     const stateClass = stateName === 'Operable' ? 'operable' : stateName === 'En Veto' ? 'veto' : 'liquidity';
     const fillClass = stateName === 'En Veto' ? 'veto' : stateName === 'Operable' ? '' : 'liquidity';
-    const scoreDisplay = pending ? '—' : (score == null ? '0' : (score < 0 ? '−100' : String(score)));
+    const scoreDisplay = pending || score == null ? '—' : (score < 0 ? '−100' : String(score));
     const width = pending ? 0 : Math.max(0, Math.min(score ?? 0, 100));
     const vetoLabel = result?.vetoes?.[0] || '';
     const market = quotes[ticker];
@@ -49,14 +49,19 @@ function renderAssets(results = null, pending = false, quotes = {}, observationD
     const fredDate = observationDates?.[fredKey];
     const fredPeriod = typeof fredDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fredDate) ? fredDate : null;
     const marketValue = (value, digits = 2) => Number.isFinite(value) ? formatNumber(value, digits) : '—';
-    return `<article class="asset-card ${result?.ticker === state.latest?.recommended ? 'is-recommended' : ''} ${stateName === 'En Veto' ? 'is-veto' : ''}">
+    const selected = result && result.ticker === state.latest?.recommended;
+    const calculated = calculatedAt && !Number.isNaN(Date.parse(calculatedAt))
+      ? new Date(calculatedAt).toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : null;
+    return `<article class="asset-card ${selected ? 'is-recommended' : ''} ${stateName === 'En Veto' ? 'is-veto' : ''}">
       <div class="asset-top"><div class="ticker-name"><strong>${ticker}</strong><small>${asset.name}</small></div><span class="priority">${asset.priority}.º</span></div>
-      <div class="asset-top"><span class="state-tag ${stateClass}">${stateName}</span>${result?.ticker === state.latest?.recommended ? '<span class="soft-tag">SELECCIÓN</span>' : ''}</div>
+      <div class="asset-top"><span class="state-tag ${stateClass}">${stateName}</span>${selected ? '<span class="soft-tag">SELECCIÓN</span>' : ''}</div>
       <div class="score-row"><div class="score-value">${scoreDisplay}<span> / 100</span></div><div class="score-caption">${result ? `Impulso ${result.scores.us} · VWAP ${result.scores.partners} · FRED ${result.scores.context}` : 'sin evaluar'}</div></div>
       <div class="score-track"><div class="score-fill ${fillClass}" style="width:${width}%"></div></div>
       <div class="card-foot"><span>${market ? `Bid ${marketValue(market.bid)} · Ask ${marketValue(market.ask)}` : (result?.conflict ? 'Conflicto → score 0' : vetoLabel ? 'Veto automático' : result?.microstructure_failures?.length ? 'Filtro pendiente' : 'Retorno guía')}</span><b>${vetoLabel || asset.expected_return}</b></div>
       ${market ? `<div class="card-foot"><span>Último ${marketValue(market.last_price)} · Spread ${marketValue(market.spread_pct, 4)}%</span></div><div class="card-foot"><span>VWAP puntuación ${marketValue(market.score_vwap)} · OR ${marketValue(market.OR_Low)}–${marketValue(market.OR_High)}${market.or_complete ? '' : ' (parcial)'}</span></div>` : ''}
       ${fredPeriod ? `<div class="card-foot"><span>FRED: periodo observado ${fredPeriod}</span></div>` : ''}
+      ${result && calculated ? `<div class="card-foot"><span>Cálculo: ${calculated} Madrid</span></div>` : ''}
+      ${unavailable[ticker] ? `<div class="card-foot"><span>Datos pendientes: ${unavailable[ticker].join(', ')}</span></div>` : ''}
       ${result?.unverified_vetoes?.length ? `<div class="card-foot"><span>Vetos sin datos: ${result.unverified_vetoes.join(', ')}</span></div>` : ''}
     </article>`;
   }).join('');
@@ -137,15 +142,67 @@ function updateExecutionLabel(active = null) {
     : 'MODO ORB (100% a las 09:45 ET)';
 }
 
+let liveScoreTimer = null;
+let liveRequestId = 0;
+
+function renderLiveResult(result) {
+  $('#recommended-ticker').textContent = result.recommended || 'LIQUIDEZ';
+  const selected = result.recommended ? result.assets[result.recommended] : null;
+  $('#recommendation-detail').textContent = selected
+    ? `${selected.name} · score ${selected.score_total}/100 · filtros sujetos a datos actualizados.`
+    : 'La fuente actual no permite una entrada operable. Mantener liquidez.';
+  renderAssets(result.assets, false, result.quotes || {}, result.indicator_observation_dates || {},
+    result.unavailable || {}, result.updated_at);
+  renderMicrostructure(result.assets);
+  updateExecutionLabel();
+}
+
+function scheduleScoreExpiry(result, requestStarted) {
+  clearTimeout(liveScoreTimer);
+  const serverTime = Date.parse(result.updated_at);
+  const deadlines = Object.fromEntries(Object.entries(result.score_expires_at_et || {})
+    .map(([ticker, expiresAt]) => [ticker, requestStarted + Date.parse(expiresAt) - serverTime]));
+
+  function expire() {
+    if (state.latest !== result) return;
+    const now = performance.now();
+    for (const [ticker, deadline] of Object.entries(deadlines)) {
+      if (!Number.isFinite(deadline) || deadline <= now) {
+        delete result.assets[ticker];
+        if (result.quotes) delete result.quotes[ticker];
+        result.unavailable[ticker] = ['datos de mercado caducados'];
+        delete deadlines[ticker];
+        result.recommended = null;
+        result.blocked_reason = 'Datos de mercado caducados; esperando la próxima lectura.';
+        for (const asset of Object.values(result.assets)) {
+          if (asset.state !== 'En Veto') asset.state = 'Liquidez';
+        }
+        $('#live-analysis-status').textContent = `LIQUIDEZ: ${result.blocked_reason}`;
+        $('#live-analysis-indicator').title = $('#live-analysis-status').textContent;
+        $('#live-analysis-indicator').classList.add('error');
+      }
+    }
+    renderLiveResult(result);
+    const remaining = Object.values(deadlines);
+    if (remaining.length) liveScoreTimer = setTimeout(expire, Math.max(0, Math.min(...remaining) - performance.now()));
+  }
+  expire();
+}
+
 async function refreshLiveAnalysis() {
+  const requestId = ++liveRequestId;
+  const requestStarted = performance.now();
   try {
     const result = await api('/api/live-analysis');
+    if (requestId !== liveRequestId) return;
     const status = $('#live-analysis-status');
     const updated = $('#live-analysis-updated');
     const marketErrors = Object.entries(result.market?.symbols || {}).flatMap(([ticker, item]) =>
       Object.values(item.errors || {}).map((error) => `${ticker}: ${error}`));
     $('#market-data-status').textContent = [result.market?.error, ...marketErrors].filter(Boolean).join(' · ');
     if (!result.ok) {
+      clearTimeout(liveScoreTimer);
+      state.latest = null;
       status.textContent = `Análisis pausado: ${result.error}`;
       $('#live-analysis-indicator')?.classList.add('error');
       $('#live-analysis-indicator').title = status.textContent;
@@ -154,6 +211,7 @@ async function refreshLiveAnalysis() {
       $('#recommendation-detail').textContent = 'La fuente no está completa. Completa los indicadores para iniciar el análisis.';
       renderAssets(null, true, result.quotes || {});
       $('#micro-summary').innerHTML = '<p>Microestructura pendiente hasta que la fuente macro esté completa.</p>';
+      updateExecutionLabel();
       return;
     }
     $('#live-analysis-indicator')?.classList.remove('error');
@@ -163,14 +221,16 @@ async function refreshLiveAnalysis() {
       ? `Mercado ${new Date(result.market.updated_at_et).toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
       : 'Mercado pendiente';
     state.latest = result;
-    $('#recommended-ticker').textContent = result.recommended || 'LIQUIDEZ';
-    const selected = result.recommended ? result.assets[result.recommended] : null;
-    $('#recommendation-detail').textContent = selected
-      ? `${selected.name} · score ${selected.score_total}/100 · filtros sujetos a datos actualizados.`
-      : 'La fuente actual no permite una entrada operable. Mantener liquidez.';
-    renderAssets(result.assets, false, result.quotes || {}, result.indicator_observation_dates || {});
-    renderMicrostructure(result.assets);
+    result.unavailable = result.unavailable || {};
+    scheduleScoreExpiry(result, requestStarted);
   } catch (error) {
+    if (requestId !== liveRequestId) return;
+    clearTimeout(liveScoreTimer);
+    state.latest = null;
+    $('#recommended-ticker').textContent = 'LIQUIDEZ';
+    $('#recommendation-detail').textContent = 'No hay datos actuales para evaluar la sesión.';
+    renderAssets(null, true);
+    $('#micro-summary').innerHTML = '<p>Microestructura pendiente hasta recibir datos actuales.</p>';
     $('#live-analysis-status').textContent = `Análisis continuo sin respuesta: ${error.message}`;
     $('#live-analysis-indicator')?.classList.add('error');
     $('#live-analysis-indicator').title = $('#live-analysis-status').textContent;
@@ -632,7 +692,7 @@ async function init() {
     await loadAccountSummary();
     await loadTracker();
     await refreshLiveAnalysis();
-    setInterval(refreshLiveAnalysis, 4000);
+    setInterval(refreshLiveAnalysis, 30000);
     setInterval(loadStatus, 30000);
     setInterval(loadAccountSummary, 30000);
     setInterval(loadTracker, 15000);

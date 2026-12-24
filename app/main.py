@@ -27,7 +27,7 @@ from app.alpaca_client import AlpacaGateway
 from app.auth import AuthenticationMiddleware
 from app.auto_scheduler import AutoScheduler, radar_delay
 from app.macro_daily_report import FRED_INDICATOR_FIELDS, LIVE_INDICATOR_FIELDS, MacroDailyReport
-from app.market_data import MarketData
+from app.market_data import MAX_DATA_AGE_SECONDS, MarketData
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config_macro.json"
@@ -1713,16 +1713,53 @@ def live_analysis() -> dict[str, Any]:
     }
     try:
         payload = AUTOMATIC._read_local_payload(now)
-        indicators = _derive_indicators(AUTOMATIC._validate_indicators(_with_live_indicators(payload, market)))
-        results = {ticker: calculate_asset(ticker, indicators) for ticker in CONFIG["assets"]}
+        live_payload = _with_live_indicators(payload, market)
+        live_indicators = live_payload.get("indicators", live_payload)
+        if not isinstance(live_indicators, dict):
+            raise ValueError("Los indicadores deben ser un objeto JSON.")
+        indicators = _derive_indicators(live_indicators)
+        results: dict[str, dict[str, Any]] = {}
+        unavailable: dict[str, list[str]] = {}
+        score_expires_at: dict[str, str] = {}
+        for ticker, rules in CONFIG["experimental_score_rules"].items():
+            invalid = []
+            for rule in rules:
+                field, value = rule["field"], indicators.get(rule["field"])
+                if rule["condition"]["op"] == "truthy":
+                    valid = isinstance(value, bool)
+                else:
+                    valid = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                if not valid:
+                    invalid.append(field)
+            if invalid:
+                unavailable[ticker] = invalid
+                continue
+            item = market["symbols"][ticker]
+            try:
+                timestamps = [
+                    datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    for value in (market["updated_at_et"], item["trade_at"])
+                ]
+                if any(value.tzinfo is None for value in timestamps):
+                    raise ValueError("Fecha sin zona horaria.")
+                expires = min(timestamps) + timedelta(seconds=MAX_DATA_AGE_SECONDS)
+                if expires <= now:
+                    raise ValueError("Datos de mercado caducados.")
+            except (TypeError, ValueError, AttributeError):
+                unavailable[ticker] = ["fecha de mercado no disponible o caducada"]
+                continue
+            results[ticker] = calculate_asset(ticker, indicators)
+            score_expires_at[ticker] = expires.isoformat()
         _market_results(results, market)
-        selected = _recommend(results, indicators)
         blocked_reason = None
         try:
             AUTOMATIC._entry_indicators(now, market)
         except (OSError, ValueError, RuntimeError) as error:
             blocked_reason = str(error)
-            selected = None
+        if unavailable and blocked_reason is None:
+            blocked_reason = "Faltan datos válidos para evaluar todos los activos."
+        selected = _recommend(results, indicators) if blocked_reason is None else None
+        if blocked_reason:
             for result in results.values():
                 if result["state"] != "En Veto":
                     result["state"] = "Liquidez"
@@ -1733,6 +1770,8 @@ def live_analysis() -> dict[str, Any]:
             "recommended": selected,
             "recommendation_label": selected or "Liquidez",
             "blocked_reason": blocked_reason,
+            "unavailable": unavailable,
+            "score_expires_at_et": score_expires_at,
             "indicator_observation_dates": payload.get("indicator_observation_dates", {}),
         }
     except (OSError, ValueError, RuntimeError) as error:

@@ -241,6 +241,7 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         market = self.market.snapshot(NOW)
         with Path("auto_indicators.example.json").open(encoding="utf-8") as file:
             indicators = json.load(file)["indicators"]
+        indicators["wti_fred_change_pct"] = 0.1
         payload = {"indicators": indicators, "updated_at_et": NOW.isoformat(), "veto_breaking_news": False,
                    "indicator_observation_dates": {"cpi_pce_actual_pp": "2026-11-01"}}
         report = {"updated_at_et": NOW.isoformat(), "veto_breaking_news": False,
@@ -268,6 +269,84 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["indicator_observation_dates"]["cpi_pce_actual_pp"], "2026-11-01")
         gateway.latest_quotes.assert_not_called()
         self.assertEqual(self.client.get_stock_snapshot.call_count, 4)
+
+    async def test_live_analysis_shows_other_scores_without_allowing_entry_when_uso_trade_stale(self):
+        from app.main import AUTOMATIC, live_analysis
+
+        def snapshots(request):
+            item = stock_snapshot()
+            if request.symbol_or_symbols == "USO":
+                item.latest_trade.timestamp = NOW - timedelta(seconds=90)
+            return {request.symbol_or_symbols: item}
+
+        self.client.get_stock_snapshot.side_effect = snapshots
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        with Path("auto_indicators.example.json").open(encoding="utf-8") as file:
+            indicators = json.load(file)["indicators"]
+        indicators["wti_fred_change_pct"] = 0.1
+        payload = {"indicators": indicators, "updated_at_et": NOW.isoformat(),
+                   "macro_complete": True, "veto_breaking_news": False}
+        report = {"updated_at_et": NOW.isoformat(), "veto_breaking_news": False,
+                  "rss_warnings": [], "alpaca_warning": None}
+        with patch("app.main.MARKET", self.market), \
+             patch("app.main.EXECUTION._now_et", return_value=NOW), \
+             patch.object(AUTOMATIC, "_read_local_payload", return_value=payload), \
+             patch.dict(AUTOMATIC.state, {"breaking_veto": False}), \
+             patch("app.main.COLLECTOR.report_result", return_value=report), \
+             patch("app.main.GATEWAY") as gateway:
+            result = live_analysis()
+        self.assertTrue(result["ok"])
+        self.assertEqual(set(result["assets"]), {"QLD", "KRE", "TLT"})
+        self.assertIn("uso_above_vwap", result["unavailable"]["USO"])
+        self.assertNotIn("USO", result["score_expires_at_et"])
+        self.assertIn("uso_above_vwap", result["blocked_reason"])
+        self.assertIsNone(result["recommended"])
+        self.assertTrue(all(item["state"] != "Operable" for item in result["assets"].values()))
+        self.assertGreater(datetime.fromisoformat(result["score_expires_at_et"]["QLD"]), NOW)
+        gateway.latest_quotes.assert_not_called()
+
+    async def test_missing_one_context_only_hides_its_asset(self):
+        from app.main import AUTOMATIC, live_analysis
+
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        with Path("auto_indicators.example.json").open(encoding="utf-8") as file:
+            indicators = json.load(file)["indicators"]
+        indicators["wti_fred_change_pct"] = 0.1
+        indicators["hy_spread_change_bps"] = None
+        payload = {"indicators": indicators, "updated_at_et": NOW.isoformat(),
+                   "macro_complete": True, "veto_breaking_news": False}
+        report = {"updated_at_et": NOW.isoformat(), "veto_breaking_news": False,
+                  "rss_warnings": [], "alpaca_warning": None}
+        with patch("app.main.MARKET", self.market), \
+             patch("app.main.EXECUTION._now_et", return_value=NOW), \
+             patch.object(AUTOMATIC, "_read_local_payload", return_value=payload), \
+             patch.dict(AUTOMATIC.state, {"breaking_veto": False}), \
+             patch("app.main.COLLECTOR.report_result", return_value=report):
+            result = live_analysis()
+        self.assertTrue(result["ok"])
+        self.assertEqual(set(result["assets"]), {"QLD", "USO", "TLT"})
+        self.assertEqual(result["unavailable"]["KRE"], ["hy_spread_change_bps"])
+        self.assertIsNone(result["recommended"])
+
+    async def test_stale_snapshot_hides_every_score_and_veto_keeps_entries_blocked(self):
+        from app.main import AUTOMATIC, live_analysis
+
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        with Path("auto_indicators.example.json").open(encoding="utf-8") as file:
+            indicators = json.load(file)["indicators"]
+        indicators["wti_fred_change_pct"] = 0.1
+        payload = {"indicators": indicators, "updated_at_et": NOW.isoformat(),
+                   "macro_complete": True, "veto_breaking_news": True}
+        with patch("app.main.MARKET", self.market), \
+             patch("app.main.EXECUTION._now_et", return_value=NOW + timedelta(seconds=31)), \
+             patch.object(AUTOMATIC, "_read_local_payload", return_value=payload):
+            result = live_analysis()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["assets"], {})
+        self.assertEqual(set(result["unavailable"]), set(SYMBOLS))
+        self.assertEqual(result["score_expires_at_et"], {})
+        self.assertIsNone(result["recommended"])
+        self.assertIn("Veto", result["blocked_reason"])
 
     async def test_market_loop_recovers_after_a_refresh_error(self):
         from app.main import AutomaticManager

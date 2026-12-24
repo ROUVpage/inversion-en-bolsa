@@ -1,0 +1,75 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+test('scores remain independent and disappear when their market data expires', () => {
+  let now = 0;
+  const timers = [];
+  const elements = {};
+  const element = () => ({
+    textContent: '', innerHTML: '', title: '',
+    classList: { add() {}, remove() {}, toggle() {} },
+  });
+  const context = {
+    Intl, Date, Math, Number, Object, String, Map, JSON,
+    performance: { now: () => now },
+    setTimeout: (fn, delay) => {
+      const timer = { fn, at: now + delay, cancelled: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout: (timer) => { if (timer) timer.cancelled = true; },
+    document: {
+      querySelector: (selector) => elements[selector] ||= element(),
+      querySelectorAll: () => [],
+    },
+  };
+  vm.createContext(context);
+  const file = path.join(__dirname, '..', 'app', 'static', 'app.js');
+  const source = fs.readFileSync(file, 'utf8').replace(/\ninit\(\);\s*$/, '\n')
+    + '\nthis.testApi = {state, scheduleScoreExpiry};';
+  vm.runInContext(source, context);
+  const { state, scheduleScoreExpiry } = context.testApi;
+  state.config = { assets: Object.fromEntries(['QLD', 'USO', 'TLT'].map((ticker, index) => [
+    ticker, { name: ticker, priority: index + 1, expected_return: '-' },
+  ])) };
+  const asset = (ticker) => ({
+    ticker, state: 'Operable', score_total: 65,
+    scores: { us: 35, partners: 0, context: 30 }, microstructure: [], vetoes: [],
+  });
+  const serverTime = Date.parse('2026-12-24T12:30:00Z');
+  const result = {
+    updated_at: new Date(serverTime).toISOString(),
+    assets: { QLD: asset('QLD'), TLT: asset('TLT') },
+    recommended: 'QLD',
+    unavailable: { USO: ['uso_above_vwap'] },
+    quotes: { QLD: {}, TLT: {} },
+    score_expires_at_et: {
+      QLD: new Date(serverTime + 10_000).toISOString(),
+      TLT: new Date(serverTime + 20_000).toISOString(),
+    },
+  };
+  state.latest = result;
+  scheduleScoreExpiry(result, 0);
+  assert.match(elements['#asset-grid'].innerHTML, /65<span> \/ 100/);
+  assert.match(elements['#asset-grid'].innerHTML, /—<span> \/ 100/);
+  assert.match(elements['#asset-grid'].innerHTML, /Datos pendientes/);
+
+  const advance = (time) => {
+    now = time;
+    const timer = timers.find((item) => !item.cancelled && item.at <= now);
+    assert.ok(timer);
+    timer.cancelled = true;
+    timer.fn();
+  };
+  advance(10_001);
+  assert.equal(result.assets.QLD, undefined);
+  assert.ok(result.assets.TLT);
+  assert.equal(result.quotes.QLD, undefined);
+  assert.equal(result.recommended, null);
+  assert.equal(elements['#recommended-ticker'].textContent, 'LIQUIDEZ');
+  advance(20_001);
+  assert.equal(Object.keys(result.assets).length, 0);
+});
