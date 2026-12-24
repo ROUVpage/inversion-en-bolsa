@@ -56,13 +56,19 @@ class RadarIntervalTests(unittest.TestCase):
 
 class DailySchedulerTests(unittest.IsolatedAsyncioTestCase):
     async def test_manual_endpoint_accepts_request_and_reports_conflict(self):
-        with patch("app.main.SCHEDULER.start_manual", new_callable=AsyncMock) as start:
+        auth = {"WEB_AUTH_USERNAME": "test", "WEB_AUTH_PASSWORD": "test-password",
+                "WEB_SESSION_SECRET": "a" * 32, "WEB_COOKIE_SECURE": "false"}
+        with patch.dict(os.environ, auth), \
+             patch("app.main.SCHEDULER.start_manual", new_callable=AsyncMock) as start:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                response = await client.post("/api/macro-study/run-now")
+                login = await client.post("/login", data={"username": "test", "password": "test-password"},
+                                          headers={"Origin": "http://test"})
+                self.assertEqual(login.status_code, 303)
+                response = await client.post("/api/macro-study/run-now", headers={"Origin": "http://test"})
                 self.assertEqual(response.status_code, 202)
                 self.assertEqual(response.json(), {"status": "running"})
                 start.side_effect = RuntimeError("Ya hay un estudio manual en curso.")
-                response = await client.post("/api/macro-study/run-now")
+                response = await client.post("/api/macro-study/run-now", headers={"Origin": "http://test"})
                 self.assertEqual(response.status_code, 409)
                 self.assertIn("en curso", response.json()["detail"])
 

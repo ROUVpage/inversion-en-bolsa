@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from requests.exceptions import RequestException
 
 from app.alpaca_client import AlpacaGateway
+from app.auth import AuthenticationMiddleware
 from app.auto_scheduler import AutoScheduler, radar_delay
 from app.macro_daily_report import FRED_INDICATOR_FIELDS, LIVE_INDICATOR_FIELDS, MacroDailyReport
 from app.market_data import MarketData
@@ -88,6 +89,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Macro Desk | Alpaca", version="1.0.0", lifespan=lifespan)
+app.add_middleware(AuthenticationMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_PATH), name="static")
 
 
