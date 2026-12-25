@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import logging
 import math
 import os
@@ -30,6 +31,16 @@ from app.macro_daily_report import FRED_INDICATOR_FIELDS, LIVE_INDICATOR_FIELDS,
 from app.market_data import MAX_DATA_AGE_SECONDS, MarketData
 
 ROOT = Path(__file__).resolve().parent.parent
+STATE_DIR = Path(os.getenv("STATE_DIR", "").strip() or ROOT)
+
+
+def resolve_state_file(filename: str) -> Path:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    target = STATE_DIR / filename
+    seed = ROOT / filename
+    if not target.exists() and seed.exists():
+        shutil.copy2(seed, target)
+    return target
 CONFIG_PATH = ROOT / "config_macro.json"
 STATIC_PATH = ROOT / "app" / "static"
 CONFIG: dict[str, Any] = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -826,8 +837,8 @@ EXECUTION = ExecutionManager()
 
 class AutomaticManager:
     def __init__(self) -> None:
-        self.state_path = ROOT / "automatic_state.json"
-        self.indicators_path = ROOT / "auto_indicators.json"
+        self.state_path = resolve_state_file("automatic_state.json")
+        self.indicators_path = resolve_state_file("auto_indicators.json")
         self.task: asyncio.Task[None] | None = None
         self.lock = threading.RLock()
         self.enabled = os.getenv("AUTO_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
@@ -838,7 +849,7 @@ class AutomaticManager:
             stored = {}
         self.state = {
             "enabled": self.enabled,
-            "capital_usd": float(stored.get("capital_usd", os.getenv("AUTO_CAPITAL_USD", 10000))),
+            "capital_usd": float(stored.get("capital_usd", os.getenv("AUTO_CAPITAL_USD", 30))),
             "eur_per_usd": float(stored.get("eur_per_usd", os.getenv("AUTO_EUR_PER_USD", 0.92))),
             "last_session": stored.get("last_session"),
             "last_entry_session": stored.get("last_entry_session"),
@@ -1237,7 +1248,7 @@ COLLECTOR = IndicatorCollector(MacroDailyReport(ROOT, GATEWAY, CONFIG))
 
 class DailyAutopilot:
     def __init__(self) -> None:
-        self.state_path = ROOT / "daily_state.json"
+        self.state_path = resolve_state_file("daily_state.json")
         self.task: asyncio.Task[None] | None = None
         self.lock = threading.RLock()
         self.stop_event: asyncio.Event | None = None
