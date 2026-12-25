@@ -129,8 +129,10 @@ class MacroDailyReport:
         self.root = root
         self.gateway = gateway
         self.config = config
-        self.output_path = root / "auto_indicators.json"
-        self.breaking_news_path = root / "breaking_news.json"
+        state_dir = Path(os.getenv("STATE_DIR", "").strip() or root)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        self.output_path = state_dir / "auto_indicators.json"
+        self.breaking_news_path = state_dir / "breaking_news.json"
         self.calendar_block_path = root / ".finnhub_calendar_block.json"
         self.calendar_status = "disabled"
         self.seen_news: dict[str, set[str]] = {"rss": set(), "alpaca": set()}
