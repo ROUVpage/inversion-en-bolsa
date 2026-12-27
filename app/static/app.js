@@ -55,10 +55,11 @@ function renderAssets(results = null, pending = false, quotes = {}, observationD
     return `<article class="asset-card ${selected ? 'is-recommended' : ''} ${stateName === 'En Veto' ? 'is-veto' : ''}">
       <div class="asset-top"><div class="ticker-name"><strong>${ticker}</strong><small>${asset.name}</small></div><span class="priority">${asset.priority}.º</span></div>
       <div class="asset-top"><span class="state-tag ${stateClass}">${stateName}</span>${selected ? '<span class="soft-tag">SELECCIÓN</span>' : ''}</div>
-      <div class="score-row"><div class="score-value">${scoreDisplay}<span> / 100</span></div><div class="score-caption">${result ? `Impulso ${result.scores.us} · VWAP ${result.scores.partners} · FRED ${result.scores.context}` : 'sin evaluar'}</div></div>
+      <div class="score-row"><div class="score-value">${scoreDisplay}<span> / 100</span></div><div class="score-caption">${result ? `${result.score_indicative ? 'Orientativa (precio medio bid/ask) · ' : ''}Impulso ${result.scores.us} · VWAP ${result.scores.partners} · FRED ${result.scores.context}` : 'sin evaluar'}</div></div>
       <div class="score-track"><div class="score-fill ${fillClass}" style="width:${width}%"></div></div>
       <div class="card-foot"><span>${market ? `Bid ${marketValue(market.bid)} · Ask ${marketValue(market.ask)}` : (result?.conflict ? 'Conflicto → score 0' : vetoLabel ? 'Veto automático' : result?.microstructure_failures?.length ? 'Filtro pendiente' : 'Retorno guía')}</span><b>${vetoLabel || asset.expected_return}</b></div>
       ${market ? `<div class="card-foot"><span>Último ${marketValue(market.last_price)} · Spread ${marketValue(market.spread_pct, 4)}%</span></div><div class="card-foot"><span>VWAP puntuación ${marketValue(market.score_vwap)} · OR ${marketValue(market.OR_Low)}–${marketValue(market.OR_High)}${market.or_complete ? '' : ' (parcial)'}</span></div>` : ''}
+      ${result?.score_indicative ? `<div class="card-foot"><span>Precio medio orientativo: ${marketValue(result.score_price, 4)} (no es última operación)</span></div>` : ''}
       ${fredPeriod ? `<div class="card-foot"><span>FRED: periodo observado ${fredPeriod}</span></div>` : ''}
       ${result && calculated ? `<div class="card-foot"><span>Cálculo: ${calculated} Madrid</span></div>` : ''}
       ${unavailable[ticker] ? `<div class="card-foot"><span>Datos pendientes: ${unavailable[ticker].join(', ')}</span></div>` : ''}

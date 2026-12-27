@@ -22,6 +22,66 @@ def et(hour, minute):
 
 
 class AutoSafetyTests(unittest.TestCase):
+    def test_corrupt_paper_state_does_not_reset_execution(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "paper_execution.json"
+            path.write_text("{", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "paper_execution.json"):
+                ExecutionManager(path)
+
+    def test_corrupt_automatic_state_does_not_reset_session_guard(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "automatic_state.json").write_text("{", encoding="utf-8")
+            with patch("app.main.STATE_ROOT", root):
+                with self.assertRaisesRegex(ValueError, "automatic_state.json"):
+                    AutomaticManager()
+
+    def test_saved_paper_budget_is_capped_and_api_rejects_higher_amounts(self):
+        from pydantic import ValidationError
+
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)):
+            path = Path(directory) / "automatic_state.json"
+            path.write_text(json.dumps({"capital_usd": 10000, "last_entry_session": "2026-12-24"}),
+                            encoding="utf-8")
+            manager = AutomaticManager()
+            self.assertEqual(manager.state["capital_usd"], 30)
+            self.assertEqual(manager.state["last_entry_session"], "2026-12-24")
+            with self.assertRaises(ValidationError):
+                AutomaticModeRequest(enabled=True, capital_usd=30.01)
+
+    def test_paper_restart_reconciliation_requires_clean_account_when_state_is_missing(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("automatic_state.json", "daily_state.json"):
+                (root / name).write_text("{}", encoding="utf-8")
+            manager = ExecutionManager(root / "paper_execution.json", root / "trades_log.json")
+            with patch("app.main.STATE_ROOT", root), \
+                 patch("app.main.STATE_STARTUP_MISSING", set()), \
+                 patch("app.main.GATEWAY") as gateway:
+                gateway.status.return_value = {"configured": True, "paper": True, "connected": True}
+                gateway.get_open_orders.return_value = []
+                gateway.get_open_positions.return_value = []
+                self.assertTrue(manager.reconcile_on_startup())
+                self.assertTrue(manager.recovery_checked)
+                gateway.get_open_orders.return_value = [{
+                    "id": "broker-order", "client_order_id": "manual-order",
+                }]
+                self.assertFalse(manager.reconcile_on_startup())
+                self.assertIn("sin ejecución Paper persistida", manager.recovery_error)
+
+    def test_paper_start_cannot_exceed_authorized_cap(self):
+        from app.main import ExecutionStartRequest
+
+        manager = ExecutionManager()
+        manager.recovery_checked = True
+        request = ExecutionStartRequest(
+            ticker="QLD", score_total=80, capital_usd=31, eur_per_usd=0.92,
+            indicators={}, mode="paper", confirmed=True,
+        )
+        with self.assertRaisesRegex(HTTPException, "límite Paper"):
+            manager.start(request)
+
     def test_disabled_flag_blocks_all_automatic_stop_actions(self):
         with TemporaryDirectory() as directory, \
              patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "false"}), \
@@ -80,6 +140,9 @@ class AutoSafetyTests(unittest.TestCase):
             manager = AutomaticManager()
             manager.indicators_path = Path(directory) / "auto_indicators.json"
             with patch.object(manager, "_validate_indicators", return_value={"value": 1}), \
+                 patch("app.main._require_entry_state"), \
+                 patch("app.main.EXECUTION.recovery_checked", True), \
+                 patch("app.main.EXECUTION.recovery_error", None), \
                  patch("app.main.COLLECTOR") as collector:
                 collector.report_result.return_value = {
                     "updated_at_et": et(9, 44).isoformat(),
@@ -111,7 +174,10 @@ class AutoSafetyTests(unittest.TestCase):
                 "veto_breaking_news": False,
                 "indicators": {},
             }), encoding="utf-8")
-            with patch("app.main.COLLECTOR") as collector:
+            with patch("app.main._require_entry_state"), \
+                 patch("app.main.EXECUTION.recovery_checked", True), \
+                 patch("app.main.EXECUTION.recovery_error", None), \
+                 patch("app.main.COLLECTOR") as collector:
                 collector.report_result.return_value = {
                     "updated_at_et": et(9, 44).isoformat(),
                     "veto_breaking_news": False,
@@ -215,6 +281,7 @@ class AutoSafetyTests(unittest.TestCase):
                 "phase2_processed": False, "virtual_stop_triggered": False,
                 "phase2": {}, "hard_exit_sent": False,
             }
+            manager.recovery_checked = True
             position = {"qty": 1, "avg_entry_price": 100}
             with patch.object(manager, "_now_et", return_value=et(9, 45).replace(second=1)), \
                  patch.object(manager, "_refresh_orders"), \
@@ -242,6 +309,7 @@ class AutoSafetyTests(unittest.TestCase):
                 "hard_exit_sent": False, "regular_open_processed": False, "phase2_processed": False,
                 "exit_orders": [], "session_id": "test",
             }
+            manager.recovery_checked = True
             gateway.latest_trade_price.return_value = 90
             gateway.latest_quote.return_value = {"bid": 90}
             gateway.submit_limit_sell.return_value = {"id": "exit", "client_order_id": "test"}
@@ -305,6 +373,7 @@ class AutoSafetyTests(unittest.TestCase):
                 "phase2_processed": False, "virtual_stop_triggered": False,
                 "phase2": {}, "hard_exit_sent": False,
             }
+            manager.recovery_checked = True
             position = {"qty": 1, "avg_entry_price": 100}
             with patch.object(manager, "_now_et", return_value=et(9, 45).replace(second=1)), \
                  patch.object(manager, "_refresh_orders"), \

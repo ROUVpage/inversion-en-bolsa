@@ -249,6 +249,7 @@ class AlpacaGateway:
             "status": str(order.status),
             "group_role": str(getattr(order, "group_role", "") or "").lower().split(".")[-1],
             "symbol": order.symbol,
+            "side": str(order.side).lower().split(".")[-1],
             "qty": str(order.qty or "0"),
             "filled_qty": str(order.filled_qty or "0"),
             "filled_avg_price": str(order.filled_avg_price or "0"),
@@ -267,6 +268,22 @@ class AlpacaGateway:
 
             order = client.get_order_by_id(order_id, GetOrderByIdRequest(nested=True))
         return self._order_summary(order)
+
+    def get_open_orders(self) -> list[dict[str, Any]]:
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+
+        orders = self._trading_client().get_orders(
+            GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True)
+        )
+        return [self._order_summary(order) for order in orders]
+
+    def get_open_positions(self) -> list[dict[str, str]]:
+        return [
+            {"symbol": position.symbol, "qty": str(position.qty)}
+            for position in self._trading_client().get_all_positions()
+            if float(position.qty) != 0
+        ]
 
     def submit_limit_buy(
         self,

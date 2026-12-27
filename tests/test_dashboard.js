@@ -42,10 +42,10 @@ test('scores remain independent and disappear when their market data expires', (
   const serverTime = Date.parse('2026-12-24T12:30:00Z');
   const result = {
     updated_at: new Date(serverTime).toISOString(),
-    assets: { QLD: asset('QLD'), TLT: asset('TLT') },
+    assets: { QLD: asset('QLD'), TLT: { ...asset('TLT'), score_indicative: true, score_price: 99.995 } },
     recommended: 'QLD',
     unavailable: { USO: ['uso_above_vwap'] },
-    quotes: { QLD: {}, TLT: {} },
+    quotes: { QLD: {}, TLT: { bid: 99.99, ask: 100, spread_pct: 0.01, last_price: null } },
     score_expires_at_et: {
       QLD: new Date(serverTime + 10_000).toISOString(),
       TLT: new Date(serverTime + 20_000).toISOString(),
@@ -56,6 +56,8 @@ test('scores remain independent and disappear when their market data expires', (
   assert.match(elements['#asset-grid'].innerHTML, /65<span> \/ 100/);
   assert.match(elements['#asset-grid'].innerHTML, /—<span> \/ 100/);
   assert.match(elements['#asset-grid'].innerHTML, /Datos pendientes/);
+  assert.match(elements['#asset-grid'].innerHTML, /Orientativa \(precio medio bid\/ask\)/);
+  assert.match(elements['#asset-grid'].innerHTML, /Precio medio orientativo: 99,995 \(no es última operación\)/);
 
   const advance = (time) => {
     now = time;

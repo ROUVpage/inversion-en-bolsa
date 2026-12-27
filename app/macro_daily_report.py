@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from dotenv import load_dotenv
+from app.state_directory import read_state
 
 load_dotenv()
 
@@ -125,13 +126,14 @@ def _fred_indicators(fred: dict[str, dict[str, Any]]) -> tuple[dict[str, float |
 
 
 class MacroDailyReport:
-    def __init__(self, root: Path, gateway: Any, config: dict[str, Any]) -> None:
+    def __init__(self, root: Path, gateway: Any, config: dict[str, Any], state_root: Path | None = None) -> None:
         self.root = root
         self.gateway = gateway
         self.config = config
-        self.output_path = root / "auto_indicators.json"
-        self.breaking_news_path = root / "breaking_news.json"
-        self.calendar_block_path = root / ".finnhub_calendar_block.json"
+        state_root = state_root if state_root is not None else root
+        self.output_path = state_root / "auto_indicators.json"
+        self.breaking_news_path = state_root / "breaking_news.json"
+        self.calendar_block_path = state_root / ".finnhub_calendar_block.json"
         self.calendar_status = "disabled"
         self.seen_news: dict[str, set[str]] = {"rss": set(), "alpaca": set()}
         self.macro_data: dict[str, Any] = {}
@@ -182,12 +184,10 @@ class MacroDailyReport:
             self.calendar_status = "disabled"
             return None, [], []
         today = now.astimezone(ET_ZONE).date()
+        block = read_state(self.calendar_block_path, dict)
         try:
-            block = json.loads(self.calendar_block_path.read_text(encoding="utf-8"))
-            blocked_date = date.fromisoformat(block["blocked_date_et"])
-        except FileNotFoundError:
-            blocked_date = None
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+            blocked_date = date.fromisoformat(block["blocked_date_et"]) if block is not None else None
+        except (KeyError, TypeError, ValueError) as error:
             raise ValueError("Estado de bloqueo de Finnhub inválido; no se consultará el calendario.") from error
         if blocked_date is not None and blocked_date >= today:
             self.calendar_status = "blocked_403"
@@ -342,18 +342,18 @@ class MacroDailyReport:
         }
 
     def run(self) -> dict[str, Any]:
+        read_state(self.output_path, dict)
+        read_state(self.breaking_news_path, dict)
+        read_state(self.calendar_block_path, dict)
         indicators = self._load_source()
         if not isinstance(indicators, dict):
             raise ValueError("Los indicadores macro deben ser un objeto JSON.")
         return self._collect_news(indicators, None)
 
     def run_radar(self) -> dict[str, Any]:
-        try:
-            output = json.loads(self.output_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        output = read_state(self.output_path, dict)
+        if output is None:
             output = {}
-        if not isinstance(output, dict):
-            raise ValueError("auto_indicators.json debe contener un objeto JSON.")
         indicators = output.get("indicators", {})
         if not isinstance(indicators, dict):
             raise ValueError("Los indicadores del radar deben ser un objeto JSON.")
@@ -383,9 +383,8 @@ class MacroDailyReport:
                 extreme = True
 
         now_et = datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York"))
-        try:
-            previous = json.loads(self.breaking_news_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        previous = read_state(self.breaking_news_path, dict)
+        if previous is None:
             previous = {}
         previous_at = previous.get("updated_at_et")
         if previous.get("veto_breaking_news") and isinstance(previous_at, str):
@@ -459,7 +458,8 @@ class MacroDailyReport:
 
 if __name__ == "__main__":
     from app.alpaca_client import AlpacaGateway
+    from app.state_directory import state_directory
 
     root = Path(__file__).resolve().parent.parent
     config = json.loads((root / "config_macro.json").read_text(encoding="utf-8"))
-    print(json.dumps(MacroDailyReport(root, AlpacaGateway(config), config).run(), ensure_ascii=False))
+    print(json.dumps(MacroDailyReport(root, AlpacaGateway(config), config, state_root=state_directory(root)).run(), ensure_ascii=False))

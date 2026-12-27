@@ -239,14 +239,21 @@ class DecisionEngineTests(unittest.TestCase):
             "wti_change_pct": 0,
         }
         fixed_time = datetime(2026, 12, 22, 8, 0, tzinfo=ZoneInfo("America/New_York"))
-        with TemporaryDirectory() as temporary, patch("app.main.GATEWAY", PaperGateway()), patch.object(
-            ExecutionManager, "_now_et", return_value=fixed_time
-        ):
+        with TemporaryDirectory() as temporary, patch("app.main.STATE_ROOT", Path(temporary)), \
+             patch("app.main.STATE_STARTUP_MISSING", set()), \
+             patch("app.main.GATEWAY", PaperGateway()), \
+             patch.object(ExecutionManager, "_now_et", return_value=fixed_time):
+            for name in ("automatic_state.json", "daily_state.json"):
+                (Path(temporary) / name).write_text("{}", encoding="utf-8")
             manager = ExecutionManager(Path(temporary) / "state.json", Path(temporary) / "trades.json")
+            manager.recovery_checked = True
             result = manager.start(ExecutionStartRequest(
-                ticker="QLD", score_total=99, capital_usd=10000, eur_per_usd=0.92,
+                ticker="QLD", score_total=99, capital_usd=30, eur_per_usd=0.92,
                 indicators=indicators, mode="paper", confirmed=True,
-            ))
+            ), market={"symbols": {
+                ticker: {"last_price": 100.0, "spread_pct": 0.01}
+                for ticker in ("QLD", "USO", "KRE", "TLT")
+            }})
             self.assertTrue(result["started"])
             self.assertEqual(result["active"]["score_total"], 65)
             self.assertEqual(result["active"]["strategy"], "ORB")
@@ -263,6 +270,7 @@ class DecisionEngineTests(unittest.TestCase):
                     client_order_id=order_data.client_order_id,
                     status="new",
                     symbol=order_data.symbol,
+                    side=order_data.side,
                     qty=order_data.qty,
                     filled_qty="0",
                     filled_avg_price=None,
@@ -364,14 +372,21 @@ class DecisionEngineTests(unittest.TestCase):
             "wti_change_pct": 0,
         }
         fixed_time = datetime(2026, 12, 22, 8, 0, tzinfo=ZoneInfo("America/New_York"))
-        with TemporaryDirectory() as temporary, patch("app.main.GATEWAY", PaperGateway()), patch.object(
-            ExecutionManager, "_now_et", return_value=fixed_time
-        ):
+        with TemporaryDirectory() as temporary, patch("app.main.STATE_ROOT", Path(temporary)), \
+             patch("app.main.STATE_STARTUP_MISSING", set()), \
+             patch("app.main.GATEWAY", PaperGateway()), \
+             patch.object(ExecutionManager, "_now_et", return_value=fixed_time):
+            for name in ("automatic_state.json", "daily_state.json"):
+                (Path(temporary) / name).write_text("{}", encoding="utf-8")
             manager = ExecutionManager(Path(temporary) / "state.json", Path(temporary) / "trades.json")
+            manager.recovery_checked = True
             result = manager.start(ExecutionStartRequest(
-                ticker="QLD", score_total=99, capital_usd=10000, eur_per_usd=0.92,
+                ticker="QLD", score_total=99, capital_usd=30, eur_per_usd=0.92,
                 indicators=indicators, mode="paper", confirmed=True,
-            ))
+            ), market={"symbols": {
+                ticker: {"last_price": 100.0, "spread_pct": 0.01}
+                for ticker in ("QLD", "USO", "KRE", "TLT")
+            }})
             self.assertTrue(result["started"])
             self.assertEqual(result["active"]["score_total"], 65)
             self.assertEqual(result["active"]["strategy"], "ORB")

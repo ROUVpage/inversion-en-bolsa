@@ -16,6 +16,8 @@ from httpx import ASGITransport, AsyncClient
 
 from app.auto_scheduler import AutoScheduler, radar_delay
 from app.main import DailyAutopilot, app
+from app.state_directory import read_state, state_directory, validate_state_directory
+from app.state_directory import state_directory
 
 
 ET = ZoneInfo("America/New_York")
@@ -38,13 +40,13 @@ class RadarIntervalTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "app").mkdir()
-            for name in ("macro_daily_report.py", "alpaca_client.py"):
+            for name in ("macro_daily_report.py", "alpaca_client.py", "state_directory.py"):
                 shutil.copy2(project / "app" / name, root / "app" / name)
             (root / "config_macro.json").write_text(json.dumps({
                 "macro_sources": {"rss_urls": [], "alpaca_news": False}
             }), encoding="utf-8")
             code = f"import sys,runpy; sys.path[:0] = {[str(root)] + sys.path!r}; runpy.run_module('app.macro_daily_report', run_name='__main__')"
-            env = {**os.environ, "FRED_API_KEY": "", "MACRO_API_KEY": ""}
+            env = {**os.environ, "FRED_API_KEY": "", "MACRO_API_KEY": "", "APP_STATE_DIR": ""}
             result = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             output = json.loads((root / "auto_indicators.json").read_text(encoding="utf-8"))
@@ -52,6 +54,85 @@ class RadarIntervalTests(unittest.TestCase):
             self.assertIsNone(output["consensus"])
             self.assertTrue(any("FRED_API_KEY" in error for error in output["sources_failed"]))
             self.assertIn("updated_at_et", output)
+
+    def test_state_directory_must_exist_and_be_absolute(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict(os.environ, {"APP_STATE_DIR": "", "RAILWAY_VOLUME_MOUNT_PATH": ""}):
+                self.assertEqual(state_directory(root), root)
+            with patch.dict(os.environ, {"APP_STATE_DIR": str(root), "RAILWAY_VOLUME_MOUNT_PATH": ""}):
+                self.assertEqual(state_directory(Path("unused")), root)
+            with patch.dict(os.environ, {"APP_STATE_DIR": "", "RAILWAY_VOLUME_MOUNT_PATH": str(root)}):
+                self.assertEqual(state_directory(Path("unused")), root)
+            for value in ("relative", str(root / "missing")):
+                with self.subTest(value=value), patch.dict(os.environ, {
+                    "APP_STATE_DIR": value, "RAILWAY_VOLUME_MOUNT_PATH": ""
+                }):
+                    with self.assertRaisesRegex(RuntimeError, "ruta de estado"):
+                        state_directory(root)
+
+    def test_state_validation_does_not_modify_json_and_rejects_corruption(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = (
+                "automatic_state.json", "daily_state.json", "auto_indicators.json",
+                "breaking_news.json", "paper_execution.json", "simulation_account.json",
+                ".finnhub_calendar_block.json",
+            )
+            for name in names:
+                (root / name).write_text("{}", encoding="utf-8")
+            (root / "trades_log.json").write_text("[]", encoding="utf-8")
+            original = {name: (root / name).read_bytes() for name in (*names, "trades_log.json")}
+            self.assertEqual(validate_state_directory(root), set())
+            self.assertEqual({name: (root / name).read_bytes() for name in original}, original)
+            (root / "daily_state.json").write_text("{", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "daily_state.json"):
+                validate_state_directory(root)
+            self.assertEqual((root / "daily_state.json").read_text(encoding="utf-8"), "{")
+            with self.assertRaisesRegex(ValueError, "JSON inválido"):
+                read_state(root / "daily_state.json", dict)
+
+    def test_application_and_report_use_same_configured_state_directory(self):
+        project = Path(__file__).resolve().parent.parent
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = (
+                f"import sys; sys.path.insert(0, {str(project)!r}); "
+                "import json, app.main as m; "
+                "print(json.dumps([str(m.AUTOMATIC.indicators_path), "
+                "str(m.COLLECTOR.report.output_path), str(m.AUTOPILOT.state_path), "
+                "str(m.EXECUTION.state_path), str(m.EXECUTION.log_path), "
+                "str(m.SCHEDULER.state_root)]))"
+            )
+            env = {**os.environ, "APP_STATE_DIR": str(root), "ALPACA_API_KEY": "", "ALPACA_SECRET_KEY": ""}
+            result = subprocess.run([sys.executable, "-c", code], cwd=project, env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), [
+                str(root / "auto_indicators.json"), str(root / "auto_indicators.json"),
+                str(root / "daily_state.json"), str(root / "paper_execution.json"),
+                str(root / "trades_log.json"), str(root),
+            ])
+
+    def test_daily_report_subprocess_writes_to_configured_state_directory(self):
+        project = Path(__file__).resolve().parent.parent
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "app").mkdir()
+            state = root / "state"
+            state.mkdir()
+            for name in ("macro_daily_report.py", "alpaca_client.py", "state_directory.py"):
+                shutil.copy2(project / "app" / name, root / "app" / name)
+            (root / "config_macro.json").write_text(json.dumps({
+                "macro_sources": {"rss_urls": [], "alpaca_news": False}
+            }), encoding="utf-8")
+            code = f"import sys,runpy; sys.path[:0] = {[str(root)] + sys.path!r}; runpy.run_module('app.macro_daily_report', run_name='__main__')"
+            env = {**os.environ, "FRED_API_KEY": "", "MACRO_API_KEY": "", "APP_STATE_DIR": str(state)}
+            result = subprocess.run([sys.executable, "-c", code], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("updated_at_et", json.loads((state / "auto_indicators.json").read_text(encoding="utf-8")))
+            self.assertFalse((root / "auto_indicators.json").exists())
 
 
 class DailySchedulerTests(unittest.IsolatedAsyncioTestCase):
@@ -87,6 +168,20 @@ class DailySchedulerTests(unittest.IsolatedAsyncioTestCase):
                     await first.stop()
                 second.start()
                 await second.stop()
+
+    async def test_schedulers_share_lock_through_state_directory(self):
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            collector = SimpleNamespace(cycle_lock=asyncio.Lock())
+            first = AutoScheduler(state / "first", MagicMock(), MagicMock(), collector, state_root=state)
+            second = AutoScheduler(state / "second", MagicMock(), MagicMock(), collector, state_root=state)
+            with patch.object(first, "run", new_callable=AsyncMock), patch.object(second, "run", new_callable=AsyncMock):
+                first.start()
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "planificador activo"):
+                        second.start()
+                finally:
+                    await first.stop()
 
     async def test_daily_study_runs_once_on_market_day(self):
         with TemporaryDirectory() as directory:

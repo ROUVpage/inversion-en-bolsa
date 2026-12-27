@@ -257,6 +257,9 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("app.main.MARKET", self.market), \
              patch("app.main.EXECUTION._now_et", return_value=NOW), \
+             patch("app.main.EXECUTION.recovery_checked", True), \
+        patch("app.main.EXECUTION.recovery_error", None), \
+             patch("app.main._require_entry_state"), \
              patch.object(AUTOMATIC, "_read_local_payload", return_value=payload), \
              patch("app.main.COLLECTOR.report_result", return_value=report), \
              patch("app.main.calculate_asset", side_effect=asset), \
@@ -270,7 +273,7 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         gateway.latest_quotes.assert_not_called()
         self.assertEqual(self.client.get_stock_snapshot.call_count, 4)
 
-    async def test_live_analysis_shows_other_scores_without_allowing_entry_when_uso_trade_stale(self):
+    async def test_live_analysis_shows_indicative_midpoint_but_never_allows_entry_without_trade(self):
         from app.main import AUTOMATIC, live_analysis
 
         def snapshots(request):
@@ -290,20 +293,65 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
                   "rss_warnings": [], "alpaca_warning": None}
         with patch("app.main.MARKET", self.market), \
              patch("app.main.EXECUTION._now_et", return_value=NOW), \
+             patch("app.main.EXECUTION.recovery_checked", True), \
+        patch("app.main.EXECUTION.recovery_error", None), \
+             patch("app.main._require_entry_state"), \
              patch.object(AUTOMATIC, "_read_local_payload", return_value=payload), \
              patch.dict(AUTOMATIC.state, {"breaking_veto": False}), \
              patch("app.main.COLLECTOR.report_result", return_value=report), \
              patch("app.main.GATEWAY") as gateway:
             result = live_analysis()
         self.assertTrue(result["ok"])
-        self.assertEqual(set(result["assets"]), {"QLD", "KRE", "TLT"})
-        self.assertIn("uso_above_vwap", result["unavailable"]["USO"])
-        self.assertNotIn("USO", result["score_expires_at_et"])
-        self.assertIn("uso_above_vwap", result["blocked_reason"])
+        self.assertEqual(set(result["assets"]), set(SYMBOLS))
+        self.assertTrue(result["assets"]["USO"]["score_indicative"])
+        self.assertAlmostEqual(result["assets"]["USO"]["score_price"], 99.995)
+        self.assertIsNone(result["quotes"]["USO"]["last_price"])
+        self.assertEqual(datetime.fromisoformat(result["score_expires_at_et"]["USO"]), NOW + timedelta(seconds=29))
+        self.assertIn("operación reciente", result["blocked_reason"])
         self.assertIsNone(result["recommended"])
         self.assertTrue(all(item["state"] != "Operable" for item in result["assets"].values()))
         self.assertGreater(datetime.fromisoformat(result["score_expires_at_et"]["QLD"]), NOW)
         gateway.latest_quotes.assert_not_called()
+
+    async def test_midpoint_score_is_absent_for_stale_wide_or_crossed_quote_or_non_iex_feed(self):
+        from app.main import AUTOMATIC, live_analysis
+
+        with Path("auto_indicators.example.json").open(encoding="utf-8") as file:
+            indicators = json.load(file)["indicators"]
+        indicators["wti_fred_change_pct"] = 0.1
+        payload = {"indicators": indicators, "updated_at_et": NOW.isoformat(),
+                   "macro_complete": True, "veto_breaking_news": False}
+        report = {"updated_at_et": NOW.isoformat(), "veto_breaking_news": False,
+                  "rss_warnings": [], "alpaca_warning": None}
+        for case in ("wide", "stale", "crossed", "sip"):
+            with self.subTest(case=case):
+                def snapshots(request):
+                    item = stock_snapshot()
+                    if request.symbol_or_symbols == "USO":
+                        item.latest_trade = None
+                        if case == "wide":
+                            item.latest_quote.bid_price = 99
+                        elif case == "stale":
+                            item.latest_quote.timestamp = NOW - timedelta(seconds=31)
+                        elif case == "crossed":
+                            item.latest_quote.bid_price = 101
+                    return {request.symbol_or_symbols: item}
+
+                self.client.get_stock_snapshot.side_effect = snapshots
+                with patch.object(self.gateway, "data_feed", "sip" if case == "sip" else "iex"):
+                    await self.market.refresh(NOW, PREVIOUS_DAY)
+                    with patch("app.main.MARKET", self.market), \
+                         patch("app.main.EXECUTION._now_et", return_value=NOW), \
+                         patch("app.main.EXECUTION.recovery_checked", True), \
+                    patch("app.main.EXECUTION.recovery_error", None), \
+                         patch("app.main._require_entry_state"), \
+                         patch.object(AUTOMATIC, "_read_local_payload", return_value=payload), \
+                         patch.dict(AUTOMATIC.state, {"breaking_veto": False}), \
+                         patch("app.main.COLLECTOR.report_result", return_value=report):
+                        result = live_analysis()
+                self.assertNotIn("USO", result["assets"])
+                self.assertIn("USO", result["unavailable"])
+                self.assertIsNone(result["recommended"])
 
     async def test_missing_one_context_only_hides_its_asset(self):
         from app.main import AUTOMATIC, live_analysis
@@ -319,6 +367,9 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
                   "rss_warnings": [], "alpaca_warning": None}
         with patch("app.main.MARKET", self.market), \
              patch("app.main.EXECUTION._now_et", return_value=NOW), \
+             patch("app.main.EXECUTION.recovery_checked", True), \
+        patch("app.main.EXECUTION.recovery_error", None), \
+             patch("app.main._require_entry_state"), \
              patch.object(AUTOMATIC, "_read_local_payload", return_value=payload), \
              patch.dict(AUTOMATIC.state, {"breaking_veto": False}), \
              patch("app.main.COLLECTOR.report_result", return_value=report):
@@ -339,6 +390,9 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
                    "macro_complete": True, "veto_breaking_news": True}
         with patch("app.main.MARKET", self.market), \
              patch("app.main.EXECUTION._now_et", return_value=NOW + timedelta(seconds=31)), \
+             patch("app.main.EXECUTION.recovery_checked", True), \
+             patch("app.main.EXECUTION.recovery_error", None), \
+             patch("app.main._require_entry_state"), \
              patch.object(AUTOMATIC, "_read_local_payload", return_value=payload):
             result = live_analysis()
         self.assertTrue(result["ok"])

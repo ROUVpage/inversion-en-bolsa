@@ -9,6 +9,7 @@ import threading
 import uuid
 import urllib.request
 import re
+import tempfile
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -28,8 +29,12 @@ from app.auth import AuthenticationMiddleware
 from app.auto_scheduler import AutoScheduler, radar_delay
 from app.macro_daily_report import FRED_INDICATOR_FIELDS, LIVE_INDICATOR_FIELDS, MacroDailyReport
 from app.market_data import MAX_DATA_AGE_SECONDS, MarketData
+from app.state_directory import CRITICAL_STATE_FILES, read_state, state_directory, validate_state_directory
 
 ROOT = Path(__file__).resolve().parent.parent
+STATE_ROOT = state_directory(ROOT)
+STATE_STARTUP_MISSING = validate_state_directory(STATE_ROOT)
+MAX_PAPER_CAPITAL_USD = 30.0
 CONFIG_PATH = ROOT / "config_macro.json"
 STATIC_PATH = ROOT / "app" / "static"
 CONFIG: dict[str, Any] = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -37,13 +42,17 @@ GATEWAY = AlpacaGateway(CONFIG)
 MARKET = MarketData(GATEWAY, list(CONFIG["assets"]), CONFIG["execution"]["max_spread_pct"])
 
 
-def _with_live_indicators(payload: dict[str, Any], market: dict[str, Any]) -> dict[str, Any]:
+def _with_live_indicators(
+    payload: dict[str, Any], market: dict[str, Any], *, indicative: bool = False
+) -> dict[str, Any]:
     nested = isinstance(payload.get("indicators"), dict)
     indicators = dict(payload["indicators"] if nested else payload)
     symbols = market["symbols"]
     for ticker in ("QLD", "USO", "KRE", "TLT"):
         item = symbols[ticker]
         price, previous = item["last_price"], item["previous_close"]
+        if indicative and price is None:
+            price = _indicative_midpoint(item)
         change = (float((Decimal(str(price)) / Decimal(str(previous)) - 1) * 100)
                   if price is not None and previous is not None else None)
         indicators[f"{ticker.lower()}_change_pct"] = change if change is not None and math.isfinite(change) else None
@@ -53,6 +62,16 @@ def _with_live_indicators(payload: dict[str, Any], market: dict[str, Any]) -> di
         )
     indicators["uso_spread_pct"] = symbols["USO"]["spread_pct"]
     return {**payload, "indicators": indicators} if nested else indicators
+
+
+def _indicative_midpoint(item: dict[str, Any]) -> float | None:
+    bid, ask, spread = item.get("bid"), item.get("ask"), item.get("spread_pct")
+    if (bid is None or ask is None or spread is None
+            or not all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                       for value in (bid, ask, spread))
+            or bid <= 0 or ask < bid or spread < 0 or spread > CONFIG["execution"]["max_spread_pct"]):
+        return None
+    return float((Decimal(str(bid)) + Decimal(str(ask))) / 2)
 
 
 def _market_results(results: dict[str, dict[str, Any]], market: dict[str, Any]) -> None:
@@ -69,8 +88,31 @@ def auto_trade_enabled() -> bool:
     return os.getenv("AUTO_TRADE_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
 
 
+def _paper_budget(value: Any) -> float:
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("El capital Paper debe ser numérico.") from error
+    if not math.isfinite(amount) or amount <= 0:
+        raise ValueError("El capital Paper debe ser mayor que cero y finito.")
+    return min(amount, MAX_PAPER_CAPITAL_USD)
+
+
+def _require_entry_state() -> None:
+    missing = sorted(STATE_STARTUP_MISSING & CRITICAL_STATE_FILES)
+    if missing:
+        raise ValueError("Falta estado crítico (" + ", ".join(missing) + "); entradas Paper bloqueadas.")
+    for name in sorted(CRITICAL_STATE_FILES):
+        if read_state(STATE_ROOT / name, dict) is None:
+            raise ValueError(f"{name} no está disponible; entradas Paper bloqueadas.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    with tempfile.TemporaryFile(dir=STATE_ROOT):
+        pass
+    STATE_STARTUP_MISSING.update(validate_state_directory(STATE_ROOT))
+    await asyncio.to_thread(EXECUTION.reconcile_on_startup)
     SCHEDULER.start()
     try:
         COLLECTOR.start()
@@ -149,26 +191,28 @@ class FinishSimulationRequest(BaseModel):
 
 class AutomaticModeRequest(BaseModel):
     enabled: bool
-    capital_usd: float | None = Field(default=None, ge=0)
+    capital_usd: float | None = Field(default=None, gt=0, le=MAX_PAPER_CAPITAL_USD)
     eur_per_usd: float | None = Field(default=None, gt=0)
     confirmed: bool = False
 
 
 class SimulatedAccountStore:
     def __init__(self, path: Path | None = None) -> None:
-        self.path = path or ROOT / "simulation_account.json"
+        self.path = path or STATE_ROOT / "simulation_account.json"
         self.lock = threading.Lock()
 
     def _read(self) -> dict[str, Any]:
+        data = read_state(self.path, dict)
+        if data is None:
+            return {"cash": 0.0, "total_deposits": 0.0, "updated_at": None}
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
             return {
                 "cash": float(data.get("cash", 0)),
                 "total_deposits": float(data.get("total_deposits", 0)),
                 "updated_at": data.get("updated_at"),
             }
-        except (OSError, json.JSONDecodeError, TypeError, ValueError):
-            return {"cash": 0.0, "total_deposits": 0.0, "updated_at": None}
+        except (TypeError, ValueError) as error:
+            raise ValueError("simulation_account.json contiene valores inválidos.") from error
 
     def _write(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -212,18 +256,18 @@ class ExecutionManager:
     TERMINAL_STAGES = {"LIQUIDEZ", "COMPLETED", "CANCELLED", "EXPIRED", "FAILED"}
 
     def __init__(self, state_path: Path | None = None, log_path: Path | None = None) -> None:
-        self.state_path = state_path or ROOT / "paper_execution.json"
-        self.log_path = log_path or ROOT / "trades_log.json"
+        self.state_path = state_path or STATE_ROOT / "paper_execution.json"
+        self.log_path = log_path or STATE_ROOT / "trades_log.json"
         self.lock = threading.RLock()
         self.state = self._read_json(self.state_path, None)
         self.task: asyncio.Task[None] | None = None
+        self.recovery_checked = False
+        self.recovery_error: str | None = None
 
     @staticmethod
     def _read_json(path: Path, default: Any) -> Any:
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            return default
+        payload = read_state(path, list if isinstance(default, list) else dict)
+        return default if payload is None else payload
 
     @staticmethod
     def _write_json(path: Path, payload: Any) -> None:
@@ -246,6 +290,129 @@ class ExecutionManager:
     @staticmethod
     def _label(strategy: str) -> str:
         return "MODO ESTRELLA 50%+50% (08:32 ET → 09:45 ET)" if strategy == "STAR" else "MODO ORB (100% a las 09:45 ET)"
+
+    @staticmethod
+    def _order_ids(records: list[dict[str, Any]]) -> set[str]:
+        found: set[str] = set()
+        for record in records:
+            if record.get("id"):
+                found.add(str(record["id"]))
+            found.update(ExecutionManager._order_ids(record.get("legs", [])))
+        return found
+
+    @staticmethod
+    def _order_status(order: dict[str, Any]) -> str:
+        return str(order.get("status", "")).lower().split(".")[-1]
+
+    def _adopt_open_order(self, order: dict[str, Any]) -> bool:
+        client_order_id = str(order.get("client_order_id") or "")
+        prefix = f"md-{self.state['session_id'][:10]}-"
+        if not client_order_id.startswith(prefix):
+            return False
+        phase = client_order_id[len(prefix):]
+        filled_qty = float(order.get("filled_qty") or 0)
+        record = {
+            "id": str(order["id"]),
+            "client_order_id": client_order_id,
+            "status": self._order_status(order),
+            "seen_qty": filled_qty,
+            "seen_value": filled_qty * float(order.get("filled_avg_price") or 0),
+            "legs": order.get("legs", []),
+        }
+        if phase in {"phase1", "phase2"} and order.get("side") == "buy":
+            record["phase"] = phase.upper()
+            self.state.setdefault("entry_orders", []).append(record)
+            return True
+        if phase in {"vstop", "hardexit"} and order.get("side") == "sell":
+            self.state.setdefault("exit_orders", []).append(record)
+            if phase == "hardexit":
+                self.state["hard_exit_sent"] = True
+                self.state["stage"] = "EXIT_PENDING"
+            return True
+        if phase == "stop" and order.get("side") == "sell":
+            record.update({
+                "qty": int(float(order.get("qty") or 0)),
+                "stop_price": float(order.get("stop_price") or 0),
+            })
+            self.state.setdefault("stop_orders", []).append(record)
+            self.state["stop_order"] = record
+            self.state["stop_kind"] = "native"
+            return True
+        return False
+
+    def reconcile_on_startup(self) -> bool:
+        with self.lock:
+            try:
+                _require_entry_state()
+                status = GATEWAY.status()
+                if not status.get("configured") or not status.get("paper") or not status.get("connected"):
+                    raise RuntimeError("No se puede reconciliar con Alpaca Paper; entradas bloqueadas.")
+                open_orders = GATEWAY.get_open_orders()
+                positions = GATEWAY.get_open_positions()
+                if not self.state or self.state.get("mode") != "paper" or not self._is_active():
+                    if open_orders or positions:
+                        raise RuntimeError(
+                            "Alpaca tiene órdenes o posiciones sin ejecución Paper persistida; "
+                            "revisión manual requerida."
+                        )
+                    self.recovery_checked = True
+                    self.recovery_error = None
+                    return True
+
+                tracked = self._order_ids(
+                    self.state.get("entry_orders", [])
+                    + self.state.get("exit_orders", [])
+                    + self.state.get("stop_orders", [])
+                )
+                for order in open_orders:
+                    if str(order["id"]) in tracked:
+                        continue
+                    if not self._adopt_open_order(order):
+                        raise RuntimeError(
+                            f"Orden abierta no reconciliada ({order.get('client_order_id') or order['id']}); "
+                            "entradas bloqueadas."
+                        )
+
+                unrelated = [
+                    position["symbol"] for position in positions
+                    if position["symbol"] != self.state["ticker"]
+                ]
+                if unrelated:
+                    raise RuntimeError(
+                        "Hay posiciones ajenas a la ejecución en Alpaca Paper: "
+                        + ", ".join(unrelated)
+                        + ". Revisión manual requerida."
+                    )
+                if positions and not self.state.get("entry_fills"):
+                    raise RuntimeError(
+                        "Hay una posición Paper sin fills persistidos; no se puede reconstruir con seguridad."
+                    )
+                if positions:
+                    position = self._position()
+                    entry_qty = sum(float(fill["qty"]) for fill in self.state["entry_fills"])
+                    exit_qty = sum(float(fill["qty"]) for fill in self.state.get("exit_fills", []))
+                    if position is None or abs(position["qty"] - (entry_qty - exit_qty)) > 1e-8:
+                        raise RuntimeError("La posición Paper no coincide con los fills persistidos.")
+                self._refresh_orders()
+                if self.state.get("position_qty", 0) > 0 and self._now_et().time() >= self._parse_et(
+                    CONFIG["execution"]["regular_open_et"]
+                ):
+                    active_stops = [
+                        order for order in self.state.get("stop_orders", [])
+                        if self._order_status(order) not in {"filled", "canceled", "rejected", "expired"}
+                    ]
+                    covered_qty = sum(int(order.get("qty", 0)) for order in active_stops)
+                    if covered_qty < int(self.state["position_qty"]):
+                        raise RuntimeError("Stop nativo incompleto tras reinicio; revisión manual requerida.")
+                self._save_state()
+                self.recovery_checked = True
+                self.recovery_error = None
+                return True
+            except (OSError, ValueError, RuntimeError, APIError, RequestException) as error:
+                self.recovery_checked = False
+                self.recovery_error = str(error)
+                logging.getLogger(__name__).error("Reconciliación Paper bloqueada: %s", error)
+                return False
 
     def _records(self) -> list[dict[str, Any]]:
         return self._read_json(self.log_path, [])
@@ -290,6 +457,8 @@ class ExecutionManager:
                 "active": current,
                 "mode_label": self._label(current["strategy"]) if current else "LIQUIDEZ",
                 "stop_status": stop_status,
+                "recovery_checked": self.recovery_checked,
+                "recovery_error": self.recovery_error,
                 "market_time_et": now.isoformat(),
                 "local_time_madrid": now.astimezone(ZoneInfo("Europe/Madrid")).isoformat(),
                 "trades": self._records()[-50:][::-1],
@@ -303,12 +472,28 @@ class ExecutionManager:
         verified_score = request.score_total
         veto_detected = request.veto
         if request.mode == "paper":
+            if request.capital_usd > MAX_PAPER_CAPITAL_USD:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"El límite Paper por ejecución es {MAX_PAPER_CAPITAL_USD:.2f} USD.",
+                )
+            if not self.recovery_checked or self.recovery_error:
+                raise HTTPException(
+                    status_code=409,
+                    detail=self.recovery_error or "Reconciliación Paper pendiente; entradas bloqueadas.",
+                )
+            try:
+                _require_entry_state()
+            except ValueError as error:
+                raise HTTPException(status_code=409, detail=str(error)) from error
             if request.indicators is None:
                 raise HTTPException(status_code=400, detail="Paper requiere indicadores para recalcular score y vetos en backend.")
+            market = market if market is not None else MARKET.snapshot(self._now_et())
+            if any(market["symbols"][asset]["last_price"] is None for asset in CONFIG["assets"]):
+                raise HTTPException(status_code=409, detail="Falta una operación reciente de Alpaca; entradas bloqueadas.")
             indicators = _derive_indicators(request.indicators)
             results = {asset: calculate_asset(asset, indicators) for asset in CONFIG["assets"]}
-            if market is not None:
-                _market_results(results, market)
+            _market_results(results, market)
             candidate = results[ticker]
             verified_score = candidate["score_total"]
             veto_detected = candidate["state"] == "En Veto"
@@ -539,7 +724,11 @@ class ExecutionManager:
     def _submit_buy(
         self, allocation: float, price: float, phase: str, extended_hours: bool, native_stop_pct: float | None = None
     ) -> bool:
-        notional = self.state["capital_usd"] * allocation
+        capital = float(self.state["capital_usd"])
+        if not math.isfinite(capital) or capital <= 0 or capital > MAX_PAPER_CAPITAL_USD:
+            self.state["last_error"] = "La ejecución supera el límite Paper autorizado."
+            return False
+        notional = capital * allocation
         quantity = math.floor(notional / price)
         if quantity < 1:
             self.state["last_error"] = "La asignación no alcanza para una acción entera a precio límite."
@@ -727,6 +916,10 @@ class ExecutionManager:
                 self.state["last_error"] = "AUTO_TRADE_ENABLED=false: órdenes automáticas y protección automatizada desactivadas."
                 self._save_state()
                 return
+            if not self.recovery_checked or self.recovery_error:
+                self.state["last_error"] = self.recovery_error or "Reconciliación Paper pendiente; worker pausado."
+                self._save_state()
+                return
             now = self._now_et()
             if now.date().isoformat() != self.state["session_date_et"]:
                 self.state["stage"] = "EXPIRED"
@@ -826,19 +1019,18 @@ EXECUTION = ExecutionManager()
 
 class AutomaticManager:
     def __init__(self) -> None:
-        self.state_path = ROOT / "automatic_state.json"
-        self.indicators_path = ROOT / "auto_indicators.json"
+        self.state_path = STATE_ROOT / "automatic_state.json"
+        self.indicators_path = STATE_ROOT / "auto_indicators.json"
         self.task: asyncio.Task[None] | None = None
         self.lock = threading.RLock()
         self.enabled = os.getenv("AUTO_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
         self.url = os.getenv("AUTO_INDICATORS_URL", "").strip()
-        try:
-            stored = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
+        stored = read_state(self.state_path, dict)
+        if stored is None:
             stored = {}
         self.state = {
             "enabled": self.enabled,
-            "capital_usd": float(stored.get("capital_usd", os.getenv("AUTO_CAPITAL_USD", 10000))),
+            "capital_usd": _paper_budget(stored.get("capital_usd", os.getenv("AUTO_CAPITAL_USD", 30))),
             "eur_per_usd": float(stored.get("eur_per_usd", os.getenv("AUTO_EUR_PER_USD", 0.92))),
             "last_session": stored.get("last_session"),
             "last_entry_session": stored.get("last_entry_session"),
@@ -851,6 +1043,7 @@ class AutomaticManager:
 
     def _save(self) -> None:
         with self.lock:
+            self.state["capital_usd"] = _paper_budget(self.state["capital_usd"])
             temporary = self.state_path.with_suffix(".json.tmp")
             temporary.write_text(json.dumps(self.state, indent=2, ensure_ascii=False), encoding="utf-8")
             os.replace(temporary, self.state_path)
@@ -867,7 +1060,7 @@ class AutomaticManager:
             with EXECUTION.lock:
                 self.state["enabled"] = request.enabled
                 if request.capital_usd is not None:
-                    self.state["capital_usd"] = request.capital_usd
+                    self.state["capital_usd"] = _paper_budget(request.capital_usd)
                 if request.eur_per_usd is not None:
                     self.state["eur_per_usd"] = request.eur_per_usd
                 self.state["last_status"] = "Armado" if request.enabled else "Nuevas entradas desactivadas"
@@ -897,7 +1090,9 @@ class AutomaticManager:
             with urllib.request.urlopen(request, timeout=15) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         else:
-            payload = json.loads(self.indicators_path.read_text(encoding="utf-8"))
+            payload = read_state(self.indicators_path, dict)
+            if payload is None:
+                raise FileNotFoundError(f"No existe {self.indicators_path}.")
         return self._validate_indicators(payload)
 
     def _validate_indicators(self, payload: Any) -> dict[str, Any]:
@@ -928,9 +1123,9 @@ class AutomaticManager:
         return payload
 
     def _read_local_payload(self, now: datetime) -> dict[str, Any]:
-        payload = json.loads(self.indicators_path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            raise ValueError("auto_indicators.json debe contener un objeto JSON.")
+        payload = read_state(self.indicators_path, dict)
+        if payload is None:
+            raise FileNotFoundError(f"No existe {self.indicators_path}.")
         updated = payload.get("indicators_updated_at_et", payload.get("updated_at_et"))
         if not isinstance(updated, str):
             raise ValueError("Falta updated_at_et en auto_indicators.json.")
@@ -943,6 +1138,9 @@ class AutomaticManager:
         return payload
 
     def _entry_indicators(self, now: datetime, market: dict[str, Any] | None = None) -> dict[str, Any]:
+        _require_entry_state()
+        if not EXECUTION.recovery_checked or EXECUTION.recovery_error:
+            raise ValueError(EXECUTION.recovery_error or "Reconciliación Paper pendiente; entradas bloqueadas.")
         payload = self._read_local_payload(now)
         if payload.get("veto_breaking_news") is not False or self.state.get("breaking_veto") is True:
             raise ValueError("Veto de noticias activo.")
@@ -960,7 +1158,10 @@ class AutomaticManager:
         rss_urls = CONFIG["macro_sources"]["rss_urls"]
         if report.get("alpaca_warning") and len(report.get("rss_warnings", [])) >= len(rss_urls):
             raise ValueError("No hay noticias Alpaca ni RSS oficiales disponibles.")
-        return self._validate_indicators(_with_live_indicators(payload, market or MARKET.snapshot(now)))
+        market = market if market is not None else MARKET.snapshot(now)
+        if any(market["symbols"][ticker]["last_price"] is None for ticker in CONFIG["assets"]):
+            raise ValueError("Falta una operación reciente de Alpaca; entradas bloqueadas.")
+        return self._validate_indicators(_with_live_indicators(payload, market))
 
     def _tick(self, force: bool = False) -> None:
         with self.lock:
@@ -1026,10 +1227,7 @@ class AutomaticManager:
                 self._save()
                 return
             score = results[ticker]["score_total"]
-            configured_capital = float(self.state["capital_usd"])
-            capital_usd = GATEWAY.account_equity() if configured_capital == 0 else configured_capital
-            if capital_usd <= 0:
-                raise ValueError("El capital automático es cero o la cuenta Paper no tiene equity disponible.")
+            capital_usd = _paper_budget(self.state["capital_usd"])
             request = ExecutionStartRequest(
                 ticker=ticker,
                 score_total=score,
@@ -1232,12 +1430,12 @@ class IndicatorCollector:
             self.state = {**self.state, "active": False}
 
 
-COLLECTOR = IndicatorCollector(MacroDailyReport(ROOT, GATEWAY, CONFIG))
+COLLECTOR = IndicatorCollector(MacroDailyReport(ROOT, GATEWAY, CONFIG, state_root=STATE_ROOT))
 
 
 class DailyAutopilot:
     def __init__(self) -> None:
-        self.state_path = ROOT / "daily_state.json"
+        self.state_path = STATE_ROOT / "daily_state.json"
         self.task: asyncio.Task[None] | None = None
         self.lock = threading.RLock()
         self.stop_event: asyncio.Event | None = None
@@ -1433,7 +1631,7 @@ class DailyAutopilot:
                             EXECUTION.state["stage"] = "EXIT_PENDING"
                             EXECUTION._save_state()
                     execution = EXECUTION.snapshot().get("active") or {}
-                    log_path = ROOT / "trades_log.json"
+                    log_path = STATE_ROOT / "trades_log.json"
                     try:
                         records = json.loads(log_path.read_text(encoding="utf-8"))
                     except (FileNotFoundError, json.JSONDecodeError):
@@ -1463,7 +1661,7 @@ class DailyAutopilot:
 
 
 AUTOPILOT = DailyAutopilot()
-SCHEDULER = AutoScheduler(ROOT, GATEWAY, AUTOPILOT, COLLECTOR)
+SCHEDULER = AutoScheduler(ROOT, GATEWAY, AUTOPILOT, COLLECTOR, state_root=STATE_ROOT)
 
 
 def _compare(value: Any, condition: dict[str, Any]) -> bool:
@@ -1713,7 +1911,8 @@ def live_analysis() -> dict[str, Any]:
     }
     try:
         payload = AUTOMATIC._read_local_payload(now)
-        live_payload = _with_live_indicators(payload, market)
+        allow_indicative = MARKET.gateway.data_feed == "iex"
+        live_payload = _with_live_indicators(payload, market, indicative=allow_indicative)
         live_indicators = live_payload.get("indicators", live_payload)
         if not isinstance(live_indicators, dict):
             raise ValueError("Los indicadores deben ser un objeto JSON.")
@@ -1735,10 +1934,11 @@ def live_analysis() -> dict[str, Any]:
                 unavailable[ticker] = invalid
                 continue
             item = market["symbols"][ticker]
+            indicative = allow_indicative and item["last_price"] is None and _indicative_midpoint(item) is not None
             try:
                 timestamps = [
                     datetime.fromisoformat(value.replace("Z", "+00:00"))
-                    for value in (market["updated_at_et"], item["trade_at"])
+                    for value in (market["updated_at_et"], item["quote_at"] if indicative else item["trade_at"])
                 ]
                 if any(value.tzinfo is None for value in timestamps):
                     raise ValueError("Fecha sin zona horaria.")
@@ -1749,6 +1949,9 @@ def live_analysis() -> dict[str, Any]:
                 unavailable[ticker] = ["fecha de mercado no disponible o caducada"]
                 continue
             results[ticker] = calculate_asset(ticker, indicators)
+            results[ticker]["score_indicative"] = indicative
+            if indicative:
+                results[ticker]["score_price"] = _indicative_midpoint(item)
             score_expires_at[ticker] = expires.isoformat()
         _market_results(results, market)
         blocked_reason = None

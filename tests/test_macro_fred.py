@@ -143,6 +143,9 @@ class FredReportTests(unittest.TestCase):
                  "rss_warnings": [], "alpaca_warning": None}
         manager = AutomaticManager()
         with patch.object(manager, "_read_local_payload", return_value=payload), \
+             patch("app.main._require_entry_state"), \
+             patch("app.main.EXECUTION.recovery_checked", True), \
+             patch("app.main.EXECUTION.recovery_error", None), \
              patch("app.main.COLLECTOR.report_result", return_value=radar):
             live = _derive_indicators(manager._entry_indicators(now, market))
         qld = calculate_asset("QLD", live)
@@ -198,6 +201,9 @@ class FredReportTests(unittest.TestCase):
         manager = AutomaticManager()
         payload = {"macro_complete": False, "veto_breaking_news": False, "indicators": {}}
         with patch.object(manager, "_read_local_payload", return_value=payload), \
+             patch("app.main._require_entry_state"), \
+             patch("app.main.EXECUTION.recovery_checked", True), \
+             patch("app.main.EXECUTION.recovery_error", None), \
              patch("app.main.COLLECTOR") as collector:
             with self.assertRaisesRegex(ValueError, "LIQUIDEZ"):
                 manager._entry_indicators(datetime.now(ET))
@@ -310,7 +316,7 @@ class FredReportTests(unittest.TestCase):
         self.report.calendar_block_path.write_text("{", encoding="utf-8")
         with patch.dict("os.environ", {"FINNHUB_ECONOMIC_ENABLED": "true"}), \
              patch("app.macro_daily_report.httpx.get") as get, \
-             self.assertRaisesRegex(ValueError, "Estado de bloqueo"):
+             self.assertRaisesRegex(ValueError, ".finnhub_calendar_block.json"):
             self.report._calendar("key", datetime.now(ET))
         get.assert_not_called()
 

@@ -28,8 +28,9 @@ def radar_delay(now: datetime, last_attempt: datetime | None) -> float:
 
 
 class AutoScheduler:
-    def __init__(self, root: Path, gateway: Any, autopilot: Any, collector: Any) -> None:
+    def __init__(self, root: Path, gateway: Any, autopilot: Any, collector: Any, state_root: Path | None = None) -> None:
         self.root = root
+        self.state_root = state_root if state_root is not None else root
         self.gateway = gateway
         self.autopilot = autopilot
         self.collector = collector
@@ -141,7 +142,7 @@ class AutoScheduler:
             if self.lock_file:
                 self.lock_file.close()
                 self.lock_file = None
-            lock_file = (self.root / ".auto_scheduler.lock").open("a+b")
+            lock_file = (self.state_root / ".auto_scheduler.lock").open("a+b")
             try:
                 lock_file.seek(0, os.SEEK_END)
                 if lock_file.tell() == 0:
