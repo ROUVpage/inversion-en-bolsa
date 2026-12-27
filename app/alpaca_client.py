@@ -285,10 +285,14 @@ class AlpacaGateway:
             if float(position.qty) != 0
         ]
 
+    def is_fractionable(self, ticker: str) -> bool:
+        asset = self._trading_client().get_asset(ticker)
+        return bool(getattr(asset, "fractionable", False))
+
     def submit_limit_buy(
         self,
         ticker: str,
-        quantity: int,
+        quantity: float,
         limit_price: float,
         client_order_id: str | None = None,
         extended_hours: bool = False,
@@ -317,7 +321,7 @@ class AlpacaGateway:
     def submit_limit_sell(
         self,
         ticker: str,
-        quantity: int,
+        quantity: float,
         limit_price: float,
         client_order_id: str,
         extended_hours: bool = False,
@@ -339,7 +343,7 @@ class AlpacaGateway:
         )
         return self._order_summary(order)
 
-    def submit_market_sell(self, ticker: str, quantity: int, client_order_id: str) -> dict[str, Any]:
+    def submit_market_sell(self, ticker: str, quantity: float, client_order_id: str) -> dict[str, Any]:
         from alpaca.trading.enums import OrderSide, OrderType, TimeInForce
         from alpaca.trading.requests import MarketOrderRequest
 
@@ -356,7 +360,7 @@ class AlpacaGateway:
         return self._order_summary(order)
 
     def submit_native_stop(
-        self, ticker: str, quantity: int, stop_price: float, client_order_id: str
+        self, ticker: str, quantity: float, stop_price: float, client_order_id: str
     ) -> dict[str, Any]:
         from alpaca.trading.enums import OrderSide, OrderType, TimeInForce
         from alpaca.trading.requests import StopOrderRequest
@@ -374,12 +378,12 @@ class AlpacaGateway:
         )
         return self._order_summary(order)
 
-    def replace_native_stop(self, order_id: str, quantity: int, stop_price: float) -> dict[str, Any]:
+    def replace_native_stop(self, order_id: str, stop_price: float) -> dict[str, Any]:
         from alpaca.trading.requests import ReplaceOrderRequest
 
         order = self._trading_client().replace_order_by_id(
             order_id,
-            ReplaceOrderRequest(qty=quantity, stop_price=stop_price),
+            ReplaceOrderRequest(stop_price=stop_price),
         )
         return self._order_summary(order)
 

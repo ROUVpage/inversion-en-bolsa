@@ -82,6 +82,64 @@ class AutoSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(HTTPException, "límite Paper"):
             manager.start(request)
 
+    def test_fractional_buy_rounds_down_within_each_phase_budget(self):
+        with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "capital_usd": 30, "ticker": "QLD", "session_id": "fractional-session",
+                "entry_orders": [],
+            }
+            gateway.is_fractionable.return_value = True
+            gateway.submit_limit_buy.return_value = {"id": "entry", "legs": []}
+
+            self.assertTrue(manager._submit_buy(0.5, 100.05, "PHASE1", True, native_stop_pct=-3))
+
+            args = gateway.submit_limit_buy.call_args.args
+            quantity = args[1]
+            self.assertEqual(quantity, 0.149925037)
+            self.assertLessEqual(quantity * args[2], 15)
+            self.assertIsNone(args[5])
+            gateway.is_fractionable.assert_called_once_with("QLD")
+
+    def test_fractional_buy_fails_closed_if_asset_or_minimum_is_unsupported(self):
+        with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "capital_usd": 30, "ticker": "QLD", "session_id": "fractional-session",
+                "entry_orders": [],
+            }
+            gateway.is_fractionable.return_value = False
+
+            self.assertFalse(manager._submit_buy(0.5, 100.05, "PHASE1", True))
+            self.assertIn("no permite fracciones", manager.state["last_error"])
+            gateway.submit_limit_buy.assert_not_called()
+
+            self.assertFalse(manager._submit_buy(0.01, 100.05, "PHASE2", False))
+            self.assertIn("mínimo de 1 USD", manager.state["last_error"])
+            gateway.is_fractionable.assert_called_once_with("QLD")
+
+    def test_fractional_native_stops_cover_added_position_without_truncation(self):
+        with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "session_id": "fractional-session", "ticker": "QLD",
+                "stop_orders": [{
+                    "id": "existing-stop", "qty": 0.2, "seen_qty": 0.1,
+                    "stop_price": 90, "status": "new",
+                }],
+            }
+            gateway.replace_native_stop.return_value = {"id": "existing-stop", "status": "new"}
+            gateway.submit_native_stop.return_value = {"id": "new-stop", "status": "new"}
+
+            manager._submit_stop({"qty": 0.3, "avg_entry_price": 100}, -3)
+
+            gateway.replace_native_stop.assert_called_once_with("existing-stop", 97)
+            args = gateway.submit_native_stop.call_args.args
+            self.assertEqual(args[:3], ("QLD", 0.2, 97))
+            self.assertRegex(args[3], r"^md-fractional-stop-[0-9a-f]{8}$")
+            self.assertEqual(manager.state["stop_orders"][1]["qty"], 0.2)
+            json.dumps(manager.state)
+
     def test_disabled_flag_blocks_all_automatic_stop_actions(self):
         with TemporaryDirectory() as directory, \
              patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "false"}), \

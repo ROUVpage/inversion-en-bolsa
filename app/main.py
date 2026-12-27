@@ -12,7 +12,7 @@ import re
 import tempfile
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 STATE_ROOT = state_directory(ROOT)
 STATE_STARTUP_MISSING = validate_state_directory(STATE_ROOT)
 MAX_PAPER_CAPITAL_USD = 30.0
+FRACTIONAL_QUANTITY_STEP = Decimal("0.000000001")
 CONFIG_PATH = ROOT / "config_macro.json"
 STATIC_PATH = ROOT / "app" / "static"
 CONFIG: dict[str, Any] = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -98,6 +99,19 @@ def _paper_budget(value: Any) -> float:
     return min(amount, MAX_PAPER_CAPITAL_USD)
 
 
+def _floor_fractional_quantity(value: float | Decimal) -> Decimal:
+    quantity = Decimal(str(value))
+    if not quantity.is_finite() or quantity < 0:
+        raise ValueError("La cantidad debe ser finita y no negativa.")
+    return quantity.quantize(FRACTIONAL_QUANTITY_STEP, rounding=ROUND_DOWN)
+
+
+def _remaining_stop_quantity(order: dict[str, Any]) -> Decimal:
+    quantity = _floor_fractional_quantity(order.get("qty", 0))
+    filled = _floor_fractional_quantity(order.get("seen_qty", 0))
+    return max(Decimal(0), quantity - filled)
+
+
 def _require_entry_state() -> None:
     missing = sorted(STATE_STARTUP_MISSING & CRITICAL_STATE_FILES)
     if missing:
@@ -145,7 +159,7 @@ class PreviewRequest(BaseModel):
     account_capital_usd: float = Field(gt=0)
     risk_pct: float = Field(gt=0, le=100)
     entry_price: float = Field(gt=0)
-    quantity: int | None = Field(default=None, ge=1)
+    quantity: float | None = Field(default=None, gt=0)
 
 
 class OrderRequest(PreviewRequest):
@@ -329,9 +343,9 @@ class ExecutionManager:
                 self.state["hard_exit_sent"] = True
                 self.state["stage"] = "EXIT_PENDING"
             return True
-        if phase == "stop" and order.get("side") == "sell":
+        if phase.startswith("stop-") and order.get("side") == "sell":
             record.update({
-                "qty": int(float(order.get("qty") or 0)),
+                "qty": float(order.get("qty") or 0),
                 "stop_price": float(order.get("stop_price") or 0),
             })
             self.state.setdefault("stop_orders", []).append(record)
@@ -401,8 +415,8 @@ class ExecutionManager:
                         order for order in self.state.get("stop_orders", [])
                         if self._order_status(order) not in {"filled", "canceled", "rejected", "expired"}
                     ]
-                    covered_qty = sum(int(order.get("qty", 0)) for order in active_stops)
-                    if covered_qty < int(self.state["position_qty"]):
+                    covered_qty = sum((float(_remaining_stop_quantity(order)) for order in active_stops), 0.0)
+                    if covered_qty + 1e-8 < float(self.state["position_qty"]):
                         raise RuntimeError("Stop nativo incompleto tras reinicio; revisión manual requerida.")
                 self._save_state()
                 self.recovery_checked = True
@@ -545,7 +559,7 @@ class ExecutionManager:
                 "capital_usd": request.capital_usd,
                 "eur_per_usd": request.eur_per_usd,
                 "position_fraction": 0.0,
-                "position_qty": 0,
+                "position_qty": 0.0,
                 "average_entry_price": None,
                 "phase1": {"status": "PENDING" if strategy == "STAR" else "NOT_REQUIRED", "spread_pct": None, "allocation_pct": 50},
                 "phase2": {"status": "PENDING", "or_high": None, "vwap": None, "price": None, "allocation_pct": None},
@@ -692,7 +706,7 @@ class ExecutionManager:
                 stop_order.update({
                     "id": stop_leg["id"],
                     "client_order_id": stop_leg["client_order_id"],
-                    "qty": int(float(stop_leg["qty"])),
+                    "qty": float(stop_leg["qty"]),
                     "stop_price": self._round_price(float(stop_leg["stop_price"])),
                     "status": stop_leg["status"].lower().split(".")[-1],
                 })
@@ -709,7 +723,7 @@ class ExecutionManager:
     def _position(self) -> dict[str, float] | None:
         position = GATEWAY.get_position(self.state["ticker"])
         if position:
-            self.state["position_qty"] = int(position["qty"])
+            self.state["position_qty"] = float(position["qty"])
             self.state["average_entry_price"] = position["avg_entry_price"]
             capital = float(self.state.get("capital_usd") or 0)
             if capital > 0:
@@ -717,7 +731,7 @@ class ExecutionManager:
                     1.0, self.state["position_qty"] * self.state["average_entry_price"] / capital
                 )
         else:
-            self.state["position_qty"] = 0
+            self.state["position_qty"] = 0.0
             self.state["position_fraction"] = 0.0
         return position
 
@@ -728,23 +742,39 @@ class ExecutionManager:
         if not math.isfinite(capital) or capital <= 0 or capital > MAX_PAPER_CAPITAL_USD:
             self.state["last_error"] = "La ejecución supera el límite Paper autorizado."
             return False
-        notional = capital * allocation
-        quantity = math.floor(notional / price)
-        if quantity < 1:
-            self.state["last_error"] = "La asignación no alcanza para una acción entera a precio límite."
+        limit_price = self._round_price(price)
+        if not math.isfinite(limit_price) or limit_price <= 0:
+            self.state["last_error"] = "El precio límite no es válido."
+            return False
+        allocation_budget = Decimal(str(capital)) * Decimal(str(allocation))
+        quantity = _floor_fractional_quantity(allocation_budget / Decimal(str(limit_price)))
+        if quantity <= 0:
+            self.state["last_error"] = "La asignación no alcanza para adquirir una participación."
+            return False
+        fractional = quantity != quantity.to_integral_value()
+        if fractional and quantity * Decimal(str(limit_price)) < Decimal("1"):
+            self.state["last_error"] = "La asignación es inferior al mínimo de 1 USD para una orden fraccionaria."
+            return False
+        if fractional and not GATEWAY.is_fractionable(self.state["ticker"]):
+            self.state["last_error"] = f"Alpaca no permite fracciones para {self.state['ticker']}; entrada bloqueada."
             return False
         client_order_id = f"md-{self.state['session_id'][:10]}-{phase.lower()}"
-        native_stop_price = self._round_price(price * (1 + native_stop_pct / 100)) if native_stop_pct is not None else None
+        native_stop_price = self._round_price(limit_price * (1 + native_stop_pct / 100)) if native_stop_pct is not None else None
         order = GATEWAY.submit_limit_buy(
-            self.state["ticker"], quantity, self._round_price(price), client_order_id, extended_hours, native_stop_price
+            self.state["ticker"], float(quantity), limit_price, client_order_id, extended_hours,
+            None if fractional else native_stop_price,
         )
-        self.state["entry_orders"].append({"id": order["id"], "client_order_id": client_order_id, "phase": phase, "seen_qty": 0, "seen_value": 0, "legs": order.get("legs", [])})
-        self.state["last_order_notional_usd"] = round(quantity * price, 2)
+        self.state["entry_orders"].append({
+            "id": order["id"], "client_order_id": client_order_id, "phase": phase,
+            "requested_qty": float(quantity), "fractional": fractional,
+            "seen_qty": 0, "seen_value": 0, "legs": order.get("legs", []),
+        })
+        self.state["last_order_notional_usd"] = round(float(quantity * Decimal(str(limit_price))), 2)
         return True
 
     def _submit_stop(self, position: dict[str, float], stop_pct: float) -> None:
-        quantity = int(position["qty"])
-        if quantity < 1:
+        quantity = _floor_fractional_quantity(position["qty"])
+        if quantity <= 0:
             return
         stop_price = self._round_price(position["avg_entry_price"] * (1 + stop_pct / 100))
         active_stops = [
@@ -752,22 +782,22 @@ class ExecutionManager:
             if order.get("status") not in {"held", "filled", "canceled", "rejected", "expired"}
         ]
         self.state["stop_orders"] = active_stops
-        covered_qty = sum(int(order.get("qty", 0)) for order in active_stops)
+        covered_qty = sum((_remaining_stop_quantity(order) for order in active_stops), Decimal(0))
         for current in active_stops:
             if current.get("stop_price") == stop_price:
                 continue
             try:
-                order = GATEWAY.replace_native_stop(current["id"], int(current["qty"]), stop_price)
+                order = GATEWAY.replace_native_stop(current["id"], stop_price)
                 current.update({"id": order["id"], "stop_price": stop_price, "status": order["status"].lower().split(".")[-1]})
             except Exception as error:
                 self.state["last_error"] = f"No se pudo actualizar el stop nativo: {error}"
                 return
-        missing_qty = max(0, quantity - covered_qty)
+        missing_qty = _floor_fractional_quantity(max(Decimal(0), quantity - covered_qty))
         if missing_qty:
-            client_order_id = f"md-{self.state['session_id'][:10]}-stop"
-            order = GATEWAY.submit_native_stop(self.state["ticker"], missing_qty, stop_price, client_order_id)
+            client_order_id = f"md-{self.state['session_id'][:10]}-stop-{uuid.uuid4().hex[:8]}"
+            order = GATEWAY.submit_native_stop(self.state["ticker"], float(missing_qty), stop_price, client_order_id)
             current = {
-                "id": order["id"], "client_order_id": client_order_id, "qty": missing_qty,
+                "id": order["id"], "client_order_id": client_order_id, "qty": float(missing_qty),
                 "stop_price": stop_price, "seen_qty": 0, "seen_value": 0,
                 "status": order["status"].lower().split(".")[-1],
             }
@@ -867,7 +897,7 @@ class ExecutionManager:
     def _hard_exit(self) -> None:
         self._cancel_pending_entry()
         position = self._position()
-        if not position or int(position["qty"]) < 1:
+        if not position or float(position["qty"]) <= 0:
             self._finalize_if_closed()
             return
         for stop_order in self.state.get("stop_orders", []):
@@ -876,7 +906,7 @@ class ExecutionManager:
             except Exception:
                 pass
         client_order_id = f"md-{self.state['session_id'][:10]}-hardexit"
-        order = GATEWAY.submit_market_sell(self.state["ticker"], int(position["qty"]), client_order_id)
+        order = GATEWAY.submit_market_sell(self.state["ticker"], float(position["qty"]), client_order_id)
         self.state["exit_orders"].append({"id": order["id"], "client_order_id": client_order_id, "seen_qty": 0, "seen_value": 0})
         self.state["hard_exit_sent"] = True
         self.state["stage"] = "EXIT_PENDING"
@@ -948,7 +978,7 @@ class ExecutionManager:
                         threshold = self.state["average_entry_price"] * (1 + asset["sl_premarket"] / 100)
                         if current_price <= threshold and not self.state["virtual_stop_triggered"]:
                             quote = GATEWAY.latest_quote(self.state["ticker"])
-                            quantity = int(position["qty"]) if position else 0
+                            quantity = float(position["qty"]) if position else 0.0
                             if quantity > 0 and quote["bid"] > 0:
                                 offset = CONFIG["execution"]["premarket_exit_limit_offset_pct"]
                                 limit_price = self._round_price(quote["bid"] * (1 - offset / 100))
@@ -2136,20 +2166,21 @@ def _preview(request: PreviewRequest) -> dict[str, Any]:
     if ticker not in CONFIG["assets"]:
         raise HTTPException(status_code=400, detail="Ticker no configurado")
     asset = CONFIG["assets"][ticker]
-    risk_budget = request.account_capital_usd * request.risk_pct / 100
-    per_share_risk = request.entry_price * abs(asset["initial_stop_pct"]) / 100
-    calculated_shares = math.floor(risk_budget / per_share_risk)
-    shares = min(request.quantity, calculated_shares) if request.quantity is not None else calculated_shares
+    risk_budget = Decimal(str(request.account_capital_usd)) * Decimal(str(request.risk_pct)) / Decimal(100)
+    per_share_risk = Decimal(str(request.entry_price)) * Decimal(str(abs(asset["initial_stop_pct"]))) / Decimal(100)
+    calculated_shares = _floor_fractional_quantity(risk_budget / per_share_risk)
+    shares = min(_floor_fractional_quantity(request.quantity), calculated_shares) if request.quantity is not None else calculated_shares
     limit_price = round(request.entry_price * (1 + asset["limit_buffer_pct"] / 100), 2)
+    position_value = shares * Decimal(str(limit_price))
     return {
         "ticker": ticker,
         "side": "buy",
-        "shares": shares,
+        "shares": float(shares),
         "entry_price": request.entry_price,
         "limit_price": limit_price,
-        "risk_budget_usd": round(risk_budget, 2),
-        "estimated_max_loss_usd": round(shares * per_share_risk, 2),
-        "position_value_usd": round(shares * limit_price, 2),
+        "risk_budget_usd": round(float(risk_budget), 2),
+        "estimated_max_loss_usd": round(float(shares * per_share_risk), 2),
+        "position_value_usd": round(float(position_value), 2),
         "stop_loss_pct": asset["initial_stop_pct"],
         "mode": "Paper" if GATEWAY.is_paper else "Simulación",
         "requires_confirmation": True,

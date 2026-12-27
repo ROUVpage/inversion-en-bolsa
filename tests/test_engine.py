@@ -146,9 +146,14 @@ class DecisionEngineTests(unittest.TestCase):
     def test_position_size_uses_stop_risk_and_order_confirmation(self):
         request = PreviewRequest(ticker="QLD", account_capital_usd=10000, risk_pct=1, entry_price=100)
         preview = _preview(request)
-        self.assertEqual(preview["shares"], 33)
-        self.assertEqual(preview["estimated_max_loss_usd"], 99)
+        self.assertEqual(preview["shares"], 33.333333333)
+        self.assertEqual(preview["estimated_max_loss_usd"], 100)
         self.assertEqual(preview["limit_price"], 100.05)
+
+        capped = _preview(PreviewRequest(
+            ticker="QLD", account_capital_usd=10000, risk_pct=1, entry_price=100, quantity=0.125
+        ))
+        self.assertEqual(capped["shares"], 0.125)
 
         with self.assertRaises(HTTPException) as rejected:
             order_submit(OrderRequest(**request.model_dump()))
@@ -262,6 +267,7 @@ class DecisionEngineTests(unittest.TestCase):
         class FakeTradingClient:
             def __init__(self):
                 self.requests = []
+                self.replacements = []
 
             def submit_order(self, order_data):
                 self.requests.append(order_data)
@@ -280,6 +286,15 @@ class DecisionEngineTests(unittest.TestCase):
                     legs=[],
                 )
 
+            def replace_order_by_id(self, order_id, order_data):
+                self.replacements.append((order_id, order_data))
+                return SimpleNamespace(
+                    id=order_id, client_order_id="native-stop", status="new",
+                    symbol="QLD", side="sell", qty="0.125", filled_qty="0",
+                    filled_avg_price=None, limit_price=None, stop_price=order_data.stop_price,
+                    group_role=None, legs=[],
+                )
+
         with patch.dict(os.environ, {"ALPACA_API_KEY": "paper-key", "ALPACA_SECRET_KEY": "paper-secret", "ALPACA_PAPER": "true"}):
             gateway = AlpacaGateway(CONFIG)
             fake_client = FakeTradingClient()
@@ -291,16 +306,26 @@ class DecisionEngineTests(unittest.TestCase):
             self.assertTrue(premarket.extended_hours)
             self.assertIsNone(premarket.notional)
 
+            gateway.submit_limit_buy("QLD", 0.125, 100, "fractional-entry")
+            fractional = fake_client.requests[-1]
+            self.assertEqual(fractional.qty, 0.125)
+            self.assertIsNone(fractional.order_class)
+
             gateway.submit_limit_buy("QLD", 5, 100, "orb-entry", native_stop_price=97)
             orb = fake_client.requests[-1]
             self.assertEqual(orb.type, OrderType.LIMIT)
             self.assertEqual(orb.order_class, OrderClass.OTO)
             self.assertEqual(orb.stop_loss.stop_price, 97)
 
-            gateway.submit_native_stop("QLD", 5, 97, "native-stop")
+            gateway.submit_native_stop("QLD", 0.125, 97, "native-stop")
             self.assertEqual(fake_client.requests[-1].type, OrderType.STOP)
-            gateway.submit_market_sell("QLD", 5, "hard-exit")
+            self.assertEqual(fake_client.requests[-1].qty, 0.125)
+            gateway.replace_native_stop("native-stop", 98)
+            self.assertEqual(fake_client.replacements[-1][1].stop_price, 98)
+            self.assertIsNone(fake_client.replacements[-1][1].qty)
+            gateway.submit_market_sell("QLD", 0.125, "hard-exit")
             self.assertEqual(fake_client.requests[-1].type, OrderType.MARKET)
+            self.assertEqual(fake_client.requests[-1].qty, 0.125)
 
     def test_account_summary_reports_cash_positions_equity_and_session_return(self):
         class FakeTradingClient:

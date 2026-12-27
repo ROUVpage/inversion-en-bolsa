@@ -29,9 +29,9 @@ test('scores remain independent and disappear when their market data expires', (
   vm.createContext(context);
   const file = path.join(__dirname, '..', 'app', 'static', 'app.js');
   const source = fs.readFileSync(file, 'utf8').replace(/\ninit\(\);\s*$/, '\n')
-    + '\nthis.testApi = {state, scheduleScoreExpiry};';
+    + '\nthis.testApi = {state, scheduleScoreExpiry, renderPreview};';
   vm.runInContext(source, context);
-  const { state, scheduleScoreExpiry } = context.testApi;
+  const { state, scheduleScoreExpiry, renderPreview } = context.testApi;
   state.config = { assets: Object.fromEntries(['QLD', 'USO', 'TLT'].map((ticker, index) => [
     ticker, { name: ticker, priority: index + 1, expected_return: '-' },
   ])) };
@@ -58,6 +58,12 @@ test('scores remain independent and disappear when their market data expires', (
   assert.match(elements['#asset-grid'].innerHTML, /Datos pendientes/);
   assert.match(elements['#asset-grid'].innerHTML, /Orientativa \(precio medio bid\/ask\)/);
   assert.match(elements['#asset-grid'].innerHTML, /Precio medio orientativo: 99,995 \(no es última operación\)/);
+  renderPreview({
+    shares: 0.123456789, limit_price: 100, estimated_max_loss_usd: 1,
+    risk_budget_usd: 1, position_value_usd: 12.35, mode: 'Paper', stop_loss_pct: -3,
+  });
+  assert.match(elements['#preview-result'].innerHTML, /PARTICIPACIÓN/);
+  assert.match(elements['#preview-result'].innerHTML, /0,123456789/);
 
   const advance = (time) => {
     now = time;
