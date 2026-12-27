@@ -22,6 +22,7 @@ CRITICAL_STATE_FILES = frozenset({"automatic_state.json", "daily_state.json"})
 def state_directory(root: Path) -> Path:
     configured = (
         os.getenv("APP_STATE_DIR", "").strip()
+        or os.getenv("STATE_DIR", "").strip()
         or os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
     )
     if not configured:

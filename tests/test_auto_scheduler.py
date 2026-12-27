@@ -64,6 +64,10 @@ class RadarIntervalTests(unittest.TestCase):
                 self.assertEqual(state_directory(Path("unused")), root)
             with patch.dict(os.environ, {"APP_STATE_DIR": "", "RAILWAY_VOLUME_MOUNT_PATH": str(root)}):
                 self.assertEqual(state_directory(Path("unused")), root)
+            with patch.dict(os.environ, {
+                "APP_STATE_DIR": "", "STATE_DIR": str(root), "RAILWAY_VOLUME_MOUNT_PATH": ""
+            }):
+                self.assertEqual(state_directory(Path("unused")), root)
             for value in ("relative", str(root / "missing")):
                 with self.subTest(value=value), patch.dict(os.environ, {
                     "APP_STATE_DIR": value, "RAILWAY_VOLUME_MOUNT_PATH": ""
