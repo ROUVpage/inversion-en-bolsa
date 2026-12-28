@@ -170,14 +170,55 @@ class AutoSafetyTests(unittest.TestCase):
         self.assertIn("QLD", candidates)
         self.assertEqual(missing, [])
 
-    def test_orb_rejects_wide_spread_even_if_trade_is_missing(self):
+    def test_orb_waits_for_wide_spread_then_accepts_the_limit(self):
         market = orb_market()
-        market["symbols"]["QLD"].update({"last_price": None, "spread_pct": 0.1})
+        market["symbols"]["QLD"]["spread_pct"] = 0.1
         rejected = {}
-        candidates, missing = _orb_candidates(orb_indicators(), market, rejected, ["QLD"])
+        candidates, waiting = _orb_candidates(orb_indicators(), market, rejected, ["QLD"])
         self.assertEqual(candidates, {})
-        self.assertEqual(missing, [])
+        self.assertEqual(waiting, ["QLD"])
+        self.assertNotIn("QLD", rejected)
+        market["symbols"]["QLD"]["spread_pct"] = 0.08
+        candidates, waiting = _orb_candidates(orb_indicators(), market, rejected, ["QLD"])
+        self.assertIn("QLD", candidates)
+        self.assertEqual(waiting, [])
+
+    def test_orb_rejects_other_failed_conditions_even_with_wide_spread(self):
+        market = orb_market()
+        market["symbols"]["QLD"].update({"spread_pct": 0.1, "OR_High": 101})
+        rejected = {}
+        candidates, waiting = _orb_candidates(orb_indicators(), market, rejected, ["QLD"])
+        self.assertEqual(candidates, {})
+        self.assertEqual(waiting, [])
         self.assertIn("QLD", rejected)
+
+    def test_orb_still_rejects_veto_with_wide_spread(self):
+        market = orb_market()
+        market["symbols"]["QLD"]["spread_pct"] = 0.1
+        indicators = {**orb_indicators(), "nfp_actual_k": -1}
+        rejected = {}
+        candidates, waiting = _orb_candidates(indicators, market, rejected, ["QLD"])
+        self.assertEqual(candidates, {})
+        self.assertEqual(waiting, [])
+        self.assertEqual(rejected["QLD"], "Veto activo.")
+
+    def test_uso_waits_for_its_stricter_spread_limit(self):
+        market = orb_market()
+        market["symbols"]["USO"] = dict(market["symbols"]["QLD"], spread_pct=0.05)
+        indicators = {
+            "uso_change_pct": 0.1, "uso_above_vwap": True,
+            "wti_fred_change_pct": 0.1, "uso_spread_pct": 0.05,
+        }
+        rejected = {}
+        candidates, waiting = _orb_candidates(indicators, market, rejected, ["USO"])
+        self.assertEqual(candidates, {})
+        self.assertEqual(waiting, ["USO"])
+        self.assertNotIn("USO", rejected)
+        market["symbols"]["USO"]["spread_pct"] = 0.03
+        indicators["uso_spread_pct"] = 0.03
+        candidates, waiting = _orb_candidates(indicators, market, rejected, ["USO"])
+        self.assertIn("USO", candidates)
+        self.assertEqual(waiting, [])
 
     def test_orb_missing_data_then_one_real_submission(self):
         from app.main import ExecutionStartRequest
@@ -282,6 +323,34 @@ class AutoSafetyTests(unittest.TestCase):
             self.assertEqual(manager.state["ticker"], "QLD")
             self.assertEqual(manager.state["phase2"]["status"], "WAITING_DATA")
 
+    def test_wide_spread_does_not_disable_existing_stop_monitor(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.MARKET") as market:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "mode": "paper", "stage": "WAIT_ORB", "strategy": "STAR", "ticker": "QLD",
+                "session_date_et": "2026-12-23", "regular_open_processed": True,
+                "phase2_processed": False, "virtual_stop_triggered": False, "phase2": {},
+                "hard_exit_sent": False, "entry_orders": [{"id": "existing"}],
+            }
+            manager.recovery_checked = True
+            automatic.state = {"enabled": True}
+            automatic._entry_indicators.return_value = orb_indicators()
+            snapshot = orb_market()
+            snapshot["symbols"]["QLD"]["spread_pct"] = 0.1
+            market.snapshot.return_value = snapshot
+            market.item_eligible.side_effect = lambda item: bool(item and item["last_price"] is not None and item["spread_pct"] is not None and item["spread_pct"] <= 0.08)
+            position = {"qty": 0.1, "avg_entry_price": 100}
+            with patch.object(manager, "_now_et", return_value=et(9, 47)), \
+                 patch.object(manager, "_refresh_orders"), patch.object(manager, "_position", return_value=position), \
+                 patch.object(manager, "_paper_phase2") as entry, patch.object(manager, "_manage_trailing") as stop, \
+                 patch.object(manager, "_finalize_if_closed"):
+                manager._tick()
+            entry.assert_not_called()
+            stop.assert_called_once_with(position)
+            self.assertFalse(manager.state["phase2_processed"])
+            self.assertNotIn("QLD", manager.state["orb_rejected"])
+
     def test_orb_order_is_not_sent_if_deadline_passes_during_validation(self):
         with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
             manager = ExecutionManager(Path(directory) / "paper.json")
@@ -318,6 +387,59 @@ class AutoSafetyTests(unittest.TestCase):
                     manager._paper_phase2(et(9, 47))
             gateway.submit_limit_buy.assert_not_called()
             self.assertIsNone(manager.state["entry_submission_pending"])
+
+    def test_orb_waits_when_spread_widens_before_submission(self):
+        with TemporaryDirectory() as directory, patch("app.main.AUTOMATIC") as automatic, \
+             patch("app.main.MARKET") as market, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "ticker": "QLD", "session_id": "test", "capital_usd": 30, "strategy": "ORB",
+                "phase2": {}, "entry_orders": [], "position_qty": 0, "position_fraction": 0,
+            }
+            automatic.state = {"enabled": True}
+            automatic._entry_indicators.return_value = orb_indicators()
+            gateway.is_fractionable.return_value = True
+            gateway.get_open_orders.return_value = []
+            gateway.get_open_positions.return_value = []
+            market.item_eligible.side_effect = lambda item: bool(item and item["last_price"] is not None and item["spread_pct"] is not None and item["spread_pct"] <= 0.08)
+            wide = orb_market()
+            wide["symbols"]["QLD"]["spread_pct"] = 0.1
+            market.snapshot.side_effect = [orb_market(), wide]
+            with patch.object(manager, "_now_et", return_value=et(9, 47)), \
+                 patch.object(manager, "_position", return_value=None):
+                with self.assertRaises(EntryDataUnavailableError):
+                    manager._paper_phase2(et(9, 47))
+            gateway.submit_limit_buy.assert_not_called()
+            self.assertIsNone(manager.state["entry_submission_pending"])
+
+    def test_orb_retries_after_spread_recovers_and_submits_once(self):
+        with TemporaryDirectory() as directory, patch("app.main.AUTOMATIC") as automatic, \
+             patch("app.main.MARKET") as market, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "ticker": "QLD", "session_id": "test", "capital_usd": 30, "strategy": "ORB",
+                "phase2": {}, "phase2_processed": False, "entry_orders": [], "position_qty": 0,
+                "position_fraction": 0,
+            }
+            automatic.state = {"enabled": True}
+            automatic._entry_indicators.return_value = orb_indicators()
+            gateway.is_fractionable.return_value = True
+            gateway.get_open_orders.return_value = []
+            gateway.get_open_positions.return_value = []
+            gateway.submit_limit_buy.return_value = {"id": "entry", "legs": []}
+            market.item_eligible.side_effect = lambda item: bool(item and item["last_price"] is not None and item["spread_pct"] is not None and item["spread_pct"] <= 0.08)
+            wide = orb_market()
+            wide["symbols"]["QLD"]["spread_pct"] = 0.1
+            market.snapshot.side_effect = [wide, orb_market(), orb_market(), orb_market()]
+            with patch.object(manager, "_now_et", return_value=et(9, 47)), \
+                 patch.object(manager, "_position", return_value=None):
+                manager._paper_phase2(et(9, 47))
+                self.assertEqual(manager.state["phase2"]["status"], "WAITING_SPREAD")
+                self.assertFalse(manager.state["phase2_processed"])
+                gateway.submit_limit_buy.assert_not_called()
+                manager._paper_phase2(et(9, 47))
+            gateway.submit_limit_buy.assert_called_once()
+            self.assertEqual(manager.state["phase2"]["status"], "ORDER_SENT")
 
     def test_uncertain_buy_is_persisted_and_never_automatically_repeated(self):
         with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
@@ -729,6 +851,34 @@ class AutoSafetyTests(unittest.TestCase):
                 manager._tick()
             self.assertEqual(execution.start.call_args.args[0].ticker, "TLT")
             self.assertIn("QLD", execution.start.call_args.kwargs["orb_rejected"])
+            self.assertEqual(manager.state["last_entry_session"], "2026-12-23")
+
+    def test_automatic_orb_waits_for_spread_without_using_daily_guard(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.GATEWAY") as gateway, \
+             patch("app.main.EXECUTION") as execution, patch("app.main.MARKET") as market:
+            manager = AutomaticManager()
+            manager.state.update({"enabled": True, "last_entry_session": None})
+            execution._now_et.return_value = et(9, 47)
+            execution._parse_et.side_effect = lambda value: datetime.strptime(value, "%H:%M:%S").time()
+            execution._is_active.return_value = False
+            execution.start.return_value = {"started": True}
+            gateway.status.return_value = {"configured": True, "paper": True}
+            gateway.is_trading_day.return_value = True
+            market.eligible.return_value = True
+            market.item_eligible.side_effect = lambda item: bool(item and item["last_price"] is not None and item["spread_pct"] is not None and item["spread_pct"] <= 0.08)
+            wide, narrow = orb_market(), orb_market()
+            wide["symbols"]["QLD"]["spread_pct"] = 0.1
+            wide["symbols"]["TLT"]["last_price"] = None
+            narrow["symbols"]["TLT"]["last_price"] = None
+            market.snapshot.side_effect = [wide, narrow]
+            with patch.object(manager, "_entry_indicators", return_value=orb_indicators()):
+                manager._tick()
+                self.assertIsNone(manager.state["last_entry_session"])
+                self.assertNotIn("QLD", manager.state["orb_rejected"])
+                execution.start.assert_not_called()
+                manager._tick()
+            self.assertEqual(execution.start.call_args.args[0].ticker, "QLD")
             self.assertEqual(manager.state["last_entry_session"], "2026-12-23")
 
     def test_paper_start_after_0945_uses_orb_candidates_not_rejected_priority(self):

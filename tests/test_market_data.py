@@ -434,7 +434,7 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
             manager._paper_phase1()
             self.assertEqual(manager.state["phase1"]["status"], "PENDING")
             manager._paper_phase2(NOW)
-        self.assertEqual(manager.state["phase2"]["status"], "LIQUIDEZ")
+        self.assertEqual(manager.state["phase2"]["status"], "WAITING_DATA")
         submit.assert_not_called()
 
     async def test_market_loop_stops_at_early_session_cutoff(self):

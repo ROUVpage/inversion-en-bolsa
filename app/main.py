@@ -125,32 +125,39 @@ def _orb_candidates(
     indicators: dict[str, Any], market: dict[str, Any], rejected: dict[str, str], tickers: list[str]
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     candidates: dict[str, dict[str, Any]] = {}
-    missing: list[str] = []
+    waiting: list[str] = []
     for ticker in tickers:
         if ticker in rejected:
             continue
         item = market["symbols"].get(ticker)
-        if item and item.get("spread_pct") is not None and item["spread_pct"] > CONFIG["execution"]["max_spread_pct"]:
-            rejected[ticker] = "Spread fuera de límite."
-            continue
         result = calculate_asset(ticker, indicators)
         if result["state"] == "En Veto":
             rejected[ticker] = "Veto activo."
             continue
         if (not item or _missing_score_fields(ticker, indicators)
                 or any(item.get(key) is None for key in ("last_price", "spread_pct", "ask"))):
-            missing.append(ticker)
+            waiting.append(ticker)
             continue
-        if (not MARKET.item_eligible(item) or result["state"] != "Operable"
+        spread_labels = {
+            rule["label"] for rule in CONFIG["assets"][ticker].get("microstructure", [])
+            if rule["field"] == f"{ticker.lower()}_spread_pct" and rule.get("kind") != "veto"
+        }
+        spread_failures = [failure for failure in result.get("microstructure_failures", []) if failure in spread_labels]
+        other_failures = [failure for failure in result.get("microstructure_failures", []) if failure not in spread_labels]
+        if (result.get("conflict") or other_failures
                 or result["score_total"] < CONFIG["execution"]["score_min_orb"]):
-            rejected[ticker] = "Puntuación, spread o filtros no cumplen los criterios."
+            rejected[ticker] = "Puntuación o filtros no cumplen los criterios."
         elif not item.get("or_complete") or item.get("OR_High") is None or item.get("vwap") is None:
-            missing.append(ticker)
+            waiting.append(ticker)
         elif item["last_price"] <= item["OR_High"] or item["last_price"] <= item["vwap"]:
             rejected[ticker] = "ORB y VWAP no confirman la entrada."
+        elif not MARKET.item_eligible(item) or spread_failures:
+            waiting.append(ticker)
+        elif result["state"] != "Operable":
+            rejected[ticker] = "El activo no cumple los criterios de entrada."
         else:
             candidates[ticker] = result
-    return candidates, missing
+    return candidates, waiting
 
 
 def auto_trade_enabled() -> bool:
@@ -969,11 +976,9 @@ class ExecutionManager:
             return
         market = MARKET.snapshot(now)["symbols"][self.state["ticker"]]
         if not MARKET.item_eligible(market):
-            self.state["phase2"].update({"status": "LIQUIDEZ", "allocation_pct": 0})
-            if market["last_price"] is not None and market["spread_pct"] is not None:
-                self.state["phase2_processed"] = True
-                self.state["stage"] = "POSITION_OPEN" if self.state["position_qty"] else "COMPLETED"
-            self.state["last_error"] = "Precio o spread ORB no verificable."
+            wide = market["spread_pct"] is not None and market["spread_pct"] > CONFIG["execution"]["max_spread_pct"]
+            self.state["phase2"].update({"status": "WAITING_SPREAD" if wide else "WAITING_DATA", "allocation_pct": 0})
+            self.state["last_error"] = "Spread fuera de límite." if wide else "Precio o spread ORB no verificable."
             return
         if not market["or_complete"] or market["OR_High"] is None or market["vwap"] is None:
             self.state["phase2"].update({"status": "NO_ORB_DATA", "allocation_pct": 0})
@@ -1006,9 +1011,9 @@ class ExecutionManager:
             except (OSError, ValueError, RuntimeError) as error:
                 raise EntryDataUnavailableError(str(error)) from error
             rejected: dict[str, str] = {}
-            candidates, missing = _orb_candidates(indicators, latest, rejected, [self.state["ticker"]])
-            if missing:
-                raise EntryDataUnavailableError("Datos ORB ausentes o caducados antes del envío.")
+            candidates, waiting = _orb_candidates(indicators, latest, rejected, [self.state["ticker"]])
+            if waiting:
+                raise EntryDataUnavailableError("Datos ORB pendientes o spread fuera de límite antes del envío.")
             if self.state["ticker"] not in candidates:
                 raise EntryConditionError(rejected.get(self.state["ticker"], "Criterios ORB no cumplidos."))
             if latest["symbols"][self.state["ticker"]]["ask"] != quote["ask"]:
@@ -1200,18 +1205,18 @@ class ExecutionManager:
                             try:
                                 if not isinstance(rejected, dict):
                                     raise ValueError("Estado de descartes ORB inválido.")
-                                candidates, missing = _orb_candidates(indicators, market, rejected, tickers)
+                                candidates, waiting = _orb_candidates(indicators, market, rejected, tickers)
                             except (KeyError, TypeError, ValueError) as error:
                                 assessment_error = str(error)
-                                candidates, missing = {}, []
+                                candidates, waiting = {}, []
                                 logging.getLogger(__name__).error("Evaluación ORB bloqueada: %s", error)
                             self._save_state()
                             ticker = _recommend(candidates, indicators)
                             if ticker is None:
-                                status = "EVALUATION_ERROR" if assessment_error else "WAITING_DATA" if missing else "LIQUIDEZ"
+                                status = "EVALUATION_ERROR" if assessment_error else "WAITING_DATA" if waiting else "LIQUIDEZ"
                                 self.state["phase2"].update({"status": status, "allocation_pct": 0})
-                                self.state["last_error"] = assessment_error or ("Faltan datos ORB." if missing else "Ningún activo cumple los criterios ORB.")
-                                if not missing:
+                                self.state["last_error"] = assessment_error or ("Faltan datos ORB o el spread supera el límite." if waiting else "Ningún activo cumple los criterios ORB.")
+                                if not waiting:
                                     self.state["phase2_processed"] = True
                                     self.state["stage"] = "POSITION_OPEN" if position else "COMPLETED"
                             else:
@@ -1501,13 +1506,13 @@ class AutomaticManager:
                 self._save()
                 return
             rejected: dict[str, str] = {}
-            missing: list[str] = []
+            waiting: list[str] = []
             if now.time() >= EXECUTION._parse_et(CONFIG["execution"]["orb_confirm_time_et"]):
                 if self.state.get("orb_evaluation_date") != session:
                     self.state["orb_evaluation_date"] = session
                     self.state["orb_rejected"] = {}
                 rejected = self.state["orb_rejected"]
-                results, missing = _orb_candidates(indicators, market, rejected, list(CONFIG["assets"]))
+                results, waiting = _orb_candidates(indicators, market, rejected, list(CONFIG["assets"]))
             else:
                 results = _eligible_results(indicators, market)
             ticker = _recommend(results, indicators)
@@ -1515,8 +1520,8 @@ class AutomaticManager:
             self.state["last_evaluation_at"] = now.isoformat()
             if not ticker:
                 self.state["last_status"] = "LIQUIDEZ"
-                self.state["last_error"] = "Faltan datos ORB." if missing else "No hay activos con datos y condiciones operables."
-                if now.time() >= EXECUTION._parse_et(CONFIG["execution"]["orb_confirm_time_et"]) and not missing:
+                self.state["last_error"] = "Faltan datos ORB o el spread supera el límite." if waiting else "No hay activos con datos y condiciones operables."
+                if now.time() >= EXECUTION._parse_et(CONFIG["execution"]["orb_confirm_time_et"]) and not waiting:
                     self.state["last_entry_session"] = session
                 self._save()
                 return
