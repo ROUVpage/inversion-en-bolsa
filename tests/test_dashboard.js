@@ -32,7 +32,7 @@ test('scores remain independent and disappear when their market data expires', (
     + '\nthis.testApi = {state, scheduleScoreExpiry, renderPreview};';
   vm.runInContext(source, context);
   const { state, scheduleScoreExpiry, renderPreview } = context.testApi;
-  state.config = { assets: Object.fromEntries(['QLD', 'USO', 'TLT'].map((ticker, index) => [
+  state.config = { execution: { max_spread_pct: 0.08 }, meta: { score_threshold: 60 }, assets: Object.fromEntries(['QLD', 'USO', 'TLT'].map((ticker, index) => [
     ticker, { name: ticker, priority: index + 1, expected_return: '-' },
   ])) };
   const asset = (ticker) => ({
@@ -44,6 +44,7 @@ test('scores remain independent and disappear when their market data expires', (
     updated_at: new Date(serverTime).toISOString(),
     assets: { QLD: asset('QLD'), TLT: { ...asset('TLT'), score_indicative: true, score_price: 99.995 } },
     recommended: 'QLD',
+    orb_rejected: { TLT: 'ORB no confirma' },
     unavailable: { USO: ['uso_above_vwap'] },
     quotes: { QLD: {}, TLT: { bid: 99.99, ask: 100, spread_pct: 0.01, last_price: null } },
     score_expires_at_et: {
@@ -58,6 +59,8 @@ test('scores remain independent and disappear when their market data expires', (
   assert.match(elements['#asset-grid'].innerHTML, /Datos pendientes/);
   assert.match(elements['#asset-grid'].innerHTML, /Orientativa \(precio medio bid\/ask\)/);
   assert.match(elements['#asset-grid'].innerHTML, /Precio medio orientativo: 99,995 \(no es última operación\)/);
+  assert.match(elements['#asset-grid'].innerHTML, /No operable: Última operación no disponible o caducada/);
+  assert.match(elements['#asset-grid'].innerHTML, /Descartado en la ventana ORB/);
   renderPreview({
     shares: 0.123456789, limit_price: 100, estimated_max_loss_usd: 1,
     risk_budget_usd: 1, position_value_usd: 12.35, mode: 'Paper', stop_loss_pct: -3,

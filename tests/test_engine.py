@@ -72,6 +72,7 @@ class DecisionEngineTests(unittest.TestCase):
                     "taiwan_exports_surprise_pct": 5,
                     "korea_chip_exports_yoy_pct": 10,
                     "qld_change_pct": 0.16,
+                    "qld_above_vwap": False,
                     "us10y_micro_bps": 2,
                     "wti_change_pct": 0,
                 }))
@@ -240,6 +241,7 @@ class DecisionEngineTests(unittest.TestCase):
             "taiwan_exports_surprise_pct": 5,
             "korea_chip_exports_yoy_pct": 10,
             "qld_change_pct": 0.16,
+            "qld_above_vwap": False,
             "us10y_micro_bps": 2,
             "wti_change_pct": 0,
         }
@@ -393,6 +395,7 @@ class DecisionEngineTests(unittest.TestCase):
             "taiwan_exports_surprise_pct": 5,
             "korea_chip_exports_yoy_pct": 10,
             "qld_change_pct": 0.16,
+            "qld_above_vwap": False,
             "us10y_micro_bps": 2,
             "wti_change_pct": 0,
         }

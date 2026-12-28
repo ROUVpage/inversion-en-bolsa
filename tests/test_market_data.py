@@ -307,9 +307,8 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(result["assets"]["USO"]["score_price"], 99.995)
         self.assertIsNone(result["quotes"]["USO"]["last_price"])
         self.assertEqual(datetime.fromisoformat(result["score_expires_at_et"]["USO"]), NOW + timedelta(seconds=29))
-        self.assertIn("operación reciente", result["blocked_reason"])
-        self.assertIsNone(result["recommended"])
-        self.assertTrue(all(item["state"] != "Operable" for item in result["assets"].values()))
+        self.assertNotEqual(result["recommended"], "USO")
+        self.assertNotEqual(result["assets"]["USO"]["state"], "Operable")
         self.assertGreater(datetime.fromisoformat(result["score_expires_at_et"]["QLD"]), NOW)
         gateway.latest_quotes.assert_not_called()
 
@@ -351,7 +350,7 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
                         result = live_analysis()
                 self.assertNotIn("USO", result["assets"])
                 self.assertIn("USO", result["unavailable"])
-                self.assertIsNone(result["recommended"])
+                self.assertNotEqual(result["recommended"], "USO")
 
     async def test_missing_one_context_only_hides_its_asset(self):
         from app.main import AUTOMATIC, live_analysis
@@ -433,7 +432,7 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
              patch.object(manager, "_now_et", return_value=NOW), \
              patch.object(manager, "_submit_buy") as submit:
             manager._paper_phase1()
-            self.assertEqual(manager.state["phase1"]["status"], "LIQUIDEZ")
+            self.assertEqual(manager.state["phase1"]["status"], "PENDING")
             manager._paper_phase2(NOW)
         self.assertEqual(manager.state["phase2"]["status"], "LIQUIDEZ")
         submit.assert_not_called()

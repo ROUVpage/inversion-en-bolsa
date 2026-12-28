@@ -49,6 +49,7 @@
     "regular_open_et": "09:30:00",
     "orb_end_et": "09:45:00",
     "orb_confirm_time_et": "09:45:01",
+    "orb_entry_deadline_et": "09:50:00",
     "hard_exit_et": "15:52:00",
     "virtual_stop_poll_seconds": 1,
     "premarket_exit_limit_offset_pct": 0.1

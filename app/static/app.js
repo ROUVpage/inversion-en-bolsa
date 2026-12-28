@@ -38,13 +38,23 @@ function renderAssets(results = null, pending = false, quotes = {}, observationD
   host.innerHTML = entries.map(([ticker, asset]) => {
     const result = results?.[ticker];
     const score = result?.score_total;
-    const stateName = pending || unavailable[ticker] ? 'Datos pendientes' : (result?.state ?? 'Liquidez');
+    const orbRejected = !pending && state.latest?.orb_rejected?.[ticker];
+    const stateName = orbRejected && result?.state !== 'En Veto'
+      ? 'Liquidez' : pending || unavailable[ticker] ? 'Datos pendientes' : (result?.state ?? 'Liquidez');
     const stateClass = stateName === 'Operable' ? 'operable' : stateName === 'En Veto' ? 'veto' : 'liquidity';
     const fillClass = stateName === 'En Veto' ? 'veto' : stateName === 'Operable' ? '' : 'liquidity';
     const scoreDisplay = pending || score == null ? '—' : (score < 0 ? '−100' : String(score));
     const width = pending ? 0 : Math.max(0, Math.min(score ?? 0, 100));
     const vetoLabel = result?.vetoes?.[0] || '';
     const market = quotes[ticker];
+    const reasons = [];
+    if (market && market.last_price == null) reasons.push('Última operación no disponible o caducada');
+    if (market && market.spread_pct == null) reasons.push('Spread no disponible o caducado');
+    if (market && market.spread_pct > state.config.execution.max_spread_pct) reasons.push('Spread fuera de límite');
+    if (result?.vetoes?.length) reasons.push('Veto activo');
+    if (orbRejected) reasons.push('Descartado en la ventana ORB');
+    if (result?.microstructure_failures?.length) reasons.push('Filtros de microestructura no cumplidos');
+    if (result && result.score_total >= 0 && result.score_total < state.config.meta.score_threshold) reasons.push('Puntuación insuficiente');
     const fredKey = ticker === 'KRE' ? 'hy_spread_change_bps' : ticker === 'USO' ? 'wti_fred_change_pct' : 'cpi_pce_actual_pp';
     const fredDate = observationDates?.[fredKey];
     const fredPeriod = typeof fredDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fredDate) ? fredDate : null;
@@ -63,6 +73,7 @@ function renderAssets(results = null, pending = false, quotes = {}, observationD
       ${fredPeriod ? `<div class="card-foot"><span>FRED: periodo observado ${fredPeriod}</span></div>` : ''}
       ${result && calculated ? `<div class="card-foot"><span>Cálculo: ${calculated} Madrid</span></div>` : ''}
       ${unavailable[ticker] ? `<div class="card-foot"><span>Datos pendientes: ${unavailable[ticker].join(', ')}</span></div>` : ''}
+      ${reasons.length ? `<div class="card-foot"><span>No operable: ${reasons.join(' · ')}</span></div>` : ''}
       ${result?.unverified_vetoes?.length ? `<div class="card-foot"><span>Vetos sin datos: ${result.unverified_vetoes.join(', ')}</span></div>` : ''}
     </article>`;
   }).join('');
@@ -139,8 +150,8 @@ function updateExecutionLabel(active = null) {
   }
   const score = state.latest.assets[ticker].score_total;
   target.textContent = score >= 80
-    ? 'MODO ESTRELLA 50%+50% (08:32 ET → 09:45 ET)'
-    : 'MODO ORB (100% a las 09:45 ET)';
+    ? 'MODO ESTRELLA 50%+50% (08:32 ET → antes de 09:50 ET)'
+    : 'MODO ORB (09:45–09:50 ET)';
 }
 
 let liveScoreTimer = null;

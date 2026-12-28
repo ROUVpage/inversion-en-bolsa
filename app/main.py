@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from zoneinfo import ZoneInfo
 
 from alpaca.common.exceptions import APIError
@@ -83,6 +83,74 @@ def _market_results(results: dict[str, dict[str, Any]], market: dict[str, Any]) 
             if result["state"] != "En Veto":
                 result["state"] = "Liquidez"
             result["microstructure_failures"].append("Precio o spread de Alpaca no verificable o fuera de límite.")
+
+
+def _missing_score_fields(ticker: str, indicators: dict[str, Any]) -> list[str]:
+    missing = []
+    for rule in CONFIG["experimental_score_rules"][ticker]:
+        value = indicators.get(rule["field"])
+        if rule["condition"]["op"] == "truthy":
+            valid = isinstance(value, bool)
+        else:
+            valid = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        if not valid:
+            missing.append(rule["field"])
+    return missing
+
+
+def _eligible_results(indicators: dict[str, Any], market: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    results = {
+        ticker: calculate_asset(ticker, indicators)
+        for ticker in CONFIG["assets"]
+        if not _missing_score_fields(ticker, indicators)
+        and MARKET.item_eligible(market["symbols"].get(ticker))
+    }
+    _market_results(results, market)
+    return results
+
+
+class EntryVetoError(ValueError):
+    pass
+
+
+class EntryDataUnavailableError(ValueError):
+    pass
+
+
+class EntryConditionError(ValueError):
+    pass
+
+
+def _orb_candidates(
+    indicators: dict[str, Any], market: dict[str, Any], rejected: dict[str, str], tickers: list[str]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    candidates: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    for ticker in tickers:
+        if ticker in rejected:
+            continue
+        item = market["symbols"].get(ticker)
+        if item and item.get("spread_pct") is not None and item["spread_pct"] > CONFIG["execution"]["max_spread_pct"]:
+            rejected[ticker] = "Spread fuera de límite."
+            continue
+        result = calculate_asset(ticker, indicators)
+        if result["state"] == "En Veto":
+            rejected[ticker] = "Veto activo."
+            continue
+        if (not item or _missing_score_fields(ticker, indicators)
+                or any(item.get(key) is None for key in ("last_price", "spread_pct", "ask"))):
+            missing.append(ticker)
+            continue
+        if (not MARKET.item_eligible(item) or result["state"] != "Operable"
+                or result["score_total"] < CONFIG["execution"]["score_min_orb"]):
+            rejected[ticker] = "Puntuación, spread o filtros no cumplen los criterios."
+        elif not item.get("or_complete") or item.get("OR_High") is None or item.get("vwap") is None:
+            missing.append(ticker)
+        elif item["last_price"] <= item["OR_High"] or item["last_price"] <= item["vwap"]:
+            rejected[ticker] = "ORB y VWAP no confirman la entrada."
+        else:
+            candidates[ticker] = result
+    return candidates, missing
 
 
 def auto_trade_enabled() -> bool:
@@ -303,7 +371,7 @@ class ExecutionManager:
 
     @staticmethod
     def _label(strategy: str) -> str:
-        return "MODO ESTRELLA 50%+50% (08:32 ET → 09:45 ET)" if strategy == "STAR" else "MODO ORB (100% a las 09:45 ET)"
+        return "MODO ESTRELLA 50%+50% (08:32 ET → antes de 09:50 ET)" if strategy == "STAR" else "MODO ORB (09:45–09:50 ET)"
 
     @staticmethod
     def _order_ids(records: list[dict[str, Any]]) -> set[str]:
@@ -372,6 +440,11 @@ class ExecutionManager:
                     self.recovery_checked = True
                     self.recovery_error = None
                     return True
+
+                if self.state.get("entry_submission_pending"):
+                    self._reconcile_pending_entry()
+                    if not self.state.get("entry_submission_pending"):
+                        self._refresh_orders()
 
                 tracked = self._order_ids(
                     self.state.get("entry_orders", [])
@@ -479,7 +552,10 @@ class ExecutionManager:
                 "metrics": self._metrics(),
             }
 
-    def start(self, request: ExecutionStartRequest, market: dict[str, Any] | None = None) -> dict[str, Any]:
+    def start(
+        self, request: ExecutionStartRequest, market: dict[str, Any] | None = None,
+        orb_rejected: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         ticker = request.ticker.upper()
         if ticker not in CONFIG["assets"]:
             raise HTTPException(status_code=400, detail="Ticker no configurado")
@@ -503,12 +579,14 @@ class ExecutionManager:
             if request.indicators is None:
                 raise HTTPException(status_code=400, detail="Paper requiere indicadores para recalcular score y vetos en backend.")
             market = market if market is not None else MARKET.snapshot(self._now_et())
-            if any(market["symbols"][asset]["last_price"] is None for asset in CONFIG["assets"]):
-                raise HTTPException(status_code=409, detail="Falta una operación reciente de Alpaca; entradas bloqueadas.")
             indicators = _derive_indicators(request.indicators)
-            results = {asset: calculate_asset(asset, indicators) for asset in CONFIG["assets"]}
-            _market_results(results, market)
-            candidate = results[ticker]
+            if self._now_et().time() >= self._parse_et(CONFIG["execution"]["orb_confirm_time_et"]):
+                results, _ = _orb_candidates(indicators, market, dict(orb_rejected or {}), list(CONFIG["assets"]))
+            else:
+                results = _eligible_results(indicators, market)
+            candidate = results.get(ticker)
+            if candidate is None:
+                return {"started": False, "stage": "LIQUIDEZ", "mode_label": "LIQUIDEZ", "reason": "Faltan datos válidos o recientes para este ticker."}
             verified_score = candidate["score_total"]
             veto_detected = candidate["state"] == "En Veto"
             if candidate["state"] != "Operable" or _recommend(results, indicators) != ticker:
@@ -525,11 +603,10 @@ class ExecutionManager:
         now = self._now_et()
         entry_time = self._parse_et(rules["premarket_entry_time_et"])
         open_time = self._parse_et(rules["regular_open_et"])
-        orb_time = self._parse_et(rules["orb_confirm_time_et"])
         if request.mode == "paper":
             if now.weekday() > 4:
                 raise HTTPException(status_code=409, detail="Hoy no es una sesión bursátil.")
-            if now.time() >= orb_time:
+            if now.time() >= self._parse_et(rules["orb_entry_deadline_et"]):
                 raise HTTPException(status_code=409, detail="La ventana de entrada ORB ya ha terminado.")
 
         with self.lock:
@@ -574,6 +651,7 @@ class ExecutionManager:
                 "virtual_stop_triggered": False,
                 "regular_open_processed": False,
                 "phase2_processed": False,
+                "orb_rejected": dict(orb_rejected or {}),
                 "hard_exit_sent": False,
                 "high_water_price": None,
                 "trailing_stop_pct": None,
@@ -735,9 +813,40 @@ class ExecutionManager:
             self.state["position_fraction"] = 0.0
         return position
 
+    def _reconcile_pending_entry(self) -> None:
+        pending = self.state.get("entry_submission_pending")
+        if not pending:
+            return
+        try:
+            order = GATEWAY.get_order(client_order_id=pending["client_order_id"])
+            if (order.get("client_order_id") != pending["client_order_id"]
+                    or order.get("symbol") != self.state["ticker"] or order.get("side") != "buy"):
+                raise ValueError("La orden encontrada no coincide con la compra pendiente.")
+            if not any(item["id"] == order["id"] for item in self.state["entry_orders"]):
+                if not self._adopt_open_order(order):
+                    raise ValueError("No se pudo asociar la orden pendiente a la sesión.")
+                self.state["entry_orders"][-1].update({"seen_qty": 0, "seen_value": 0})
+            record = next(item for item in self.state["entry_orders"] if item["id"] == order["id"])
+            self._poll_order(record, "buy")
+            phase = pending["phase"]
+            if phase == "PHASE1":
+                self.state["phase1"]["status"] = "ORDER_SENT"
+                self.state["stage"] = "PREMARKET"
+            else:
+                self.state["phase2"]["status"] = "ORDER_SENT"
+                self.state["phase2_processed"] = True
+                self.state["stage"] = "POSITION_OPEN"
+            self.state["entry_submission_pending"] = None
+            self._save_state()
+        except (OSError, ValueError, RuntimeError, APIError, RequestException) as error:
+            self.state["last_error"] = f"Compra pendiente de confirmación en Alpaca: {error}"
+
     def _submit_buy(
-        self, allocation: float, price: float, phase: str, extended_hours: bool, native_stop_pct: float | None = None
+        self, allocation: float, price: float, phase: str, extended_hours: bool, native_stop_pct: float | None = None,
+        verify_before_submit: Callable[[], None] | None = None,
     ) -> bool:
+        if self.state.get("entry_submission_pending"):
+            raise RuntimeError("Una compra anterior no está confirmada; revisión de Alpaca requerida.")
         capital = float(self.state["capital_usd"])
         if not math.isfinite(capital) or capital <= 0 or capital > MAX_PAPER_CAPITAL_USD:
             self.state["last_error"] = "La ejecución supera el límite Paper autorizado."
@@ -758,8 +867,23 @@ class ExecutionManager:
         if fractional and not GATEWAY.is_fractionable(self.state["ticker"]):
             self.state["last_error"] = f"Alpaca no permite fracciones para {self.state['ticker']}; entrada bloqueada."
             return False
+        if not self.state["entry_orders"] and (GATEWAY.get_open_orders() or GATEWAY.get_open_positions()):
+            raise RuntimeError("Hay órdenes o posiciones en Alpaca; nueva entrada bloqueada.")
+        if phase == "PHASE2" and self._now_et().time() >= self._parse_et(CONFIG["execution"]["orb_entry_deadline_et"]):
+            raise RuntimeError("La ventana de entrada ORB ha terminado.")
         client_order_id = f"md-{self.state['session_id'][:10]}-{phase.lower()}"
         native_stop_price = self._round_price(limit_price * (1 + native_stop_pct / 100)) if native_stop_pct is not None else None
+        self.state["entry_submission_pending"] = {"phase": phase, "client_order_id": client_order_id}
+        self._save_state()
+        try:
+            if verify_before_submit:
+                verify_before_submit()
+            if phase == "PHASE2" and self._now_et().time() >= self._parse_et(CONFIG["execution"]["orb_entry_deadline_et"]):
+                raise RuntimeError("La ventana de entrada ORB ha terminado.")
+        except (OSError, ValueError, RuntimeError, APIError, RequestException):
+            self.state["entry_submission_pending"] = None
+            self._save_state()
+            raise
         order = GATEWAY.submit_limit_buy(
             self.state["ticker"], float(quantity), limit_price, client_order_id, extended_hours,
             None if fractional else native_stop_price,
@@ -769,7 +893,9 @@ class ExecutionManager:
             "requested_qty": float(quantity), "fractional": fractional,
             "seen_qty": 0, "seen_value": 0, "legs": order.get("legs", []),
         })
+        self.state["entry_submission_pending"] = None
         self.state["last_order_notional_usd"] = round(float(quantity * Decimal(str(limit_price))), 2)
+        self._save_state()
         return True
 
     def _submit_stop(self, position: dict[str, float], stop_pct: float) -> None:
@@ -813,8 +939,8 @@ class ExecutionManager:
         ask = quote["ask"]
         if not MARKET.item_eligible(quote):
             self.state["last_error"] = "Precio o spread premarket no verificable."
-            self.state["phase1"]["status"] = "LIQUIDEZ"
-            self.state["stage"] = "WAIT_ORB"
+            self.state["phase1"]["status"] = "PENDING"
+            self.state["stage"] = "PREMARKET"
             return
         spread_pct = quote["spread_pct"]
         self.state["phase1"]["spread_pct"] = round(spread_pct, 5)
@@ -844,14 +970,13 @@ class ExecutionManager:
         market = MARKET.snapshot(now)["symbols"][self.state["ticker"]]
         if not MARKET.item_eligible(market):
             self.state["phase2"].update({"status": "LIQUIDEZ", "allocation_pct": 0})
-            self.state["phase2_processed"] = True
-            self.state["stage"] = "POSITION_OPEN" if self.state["position_qty"] else "COMPLETED"
+            if market["last_price"] is not None and market["spread_pct"] is not None:
+                self.state["phase2_processed"] = True
+                self.state["stage"] = "POSITION_OPEN" if self.state["position_qty"] else "COMPLETED"
             self.state["last_error"] = "Precio o spread ORB no verificable."
             return
         if not market["or_complete"] or market["OR_High"] is None or market["vwap"] is None:
             self.state["phase2"].update({"status": "NO_ORB_DATA", "allocation_pct": 0})
-            self.state["phase2_processed"] = True
-            self.state["stage"] = "POSITION_OPEN" if self.state["position_qty"] else "COMPLETED"
             return
         or_high, vwap, price = market["OR_High"], market["vwap"], market["last_price"]
         self.state["phase2"].update({"or_high": or_high, "vwap": vwap, "price": price})
@@ -868,11 +993,40 @@ class ExecutionManager:
         quote = market
         current_position = self._position()
         native_stop_pct = None if current_position else CONFIG["assets"][self.state["ticker"]]["sl_regular"]
-        submitted = self._submit_buy(allocation, quote["ask"], "PHASE2", False, native_stop_pct)
+
+        def verify_before_submit() -> None:
+            current = self._now_et()
+            latest = MARKET.snapshot(current)
+            try:
+                if not AUTOMATIC.state["enabled"]:
+                    raise EntryVetoError("Nuevas entradas automáticas desactivadas.")
+                indicators = _derive_indicators(AUTOMATIC._entry_indicators(current, latest))
+            except EntryVetoError:
+                raise
+            except (OSError, ValueError, RuntimeError) as error:
+                raise EntryDataUnavailableError(str(error)) from error
+            rejected: dict[str, str] = {}
+            candidates, missing = _orb_candidates(indicators, latest, rejected, [self.state["ticker"]])
+            if missing:
+                raise EntryDataUnavailableError("Datos ORB ausentes o caducados antes del envío.")
+            if self.state["ticker"] not in candidates:
+                raise EntryConditionError(rejected.get(self.state["ticker"], "Criterios ORB no cumplidos."))
+            if latest["symbols"][self.state["ticker"]]["ask"] != quote["ask"]:
+                raise EntryDataUnavailableError("La cotización cambió antes del envío; se requiere una nueva lectura.")
+            item = latest["symbols"][self.state["ticker"]]
+            confirmed = MARKET.snapshot(self._now_et())["symbols"][self.state["ticker"]]
+            fields = ("last_price", "ask", "spread_pct", "previous_close", "score_vwap", "OR_High", "vwap", "or_complete")
+            if any(confirmed.get(field) != item.get(field) for field in fields):
+                raise EntryDataUnavailableError("Los datos cambiaron o caducaron antes del envío.")
+            self.state["score_total"] = candidates[self.state["ticker"]]["score_total"]
+
+        submitted = self._submit_buy(
+            allocation, quote["ask"], "PHASE2", False, native_stop_pct, verify_before_submit
+        )
         phase2_status = "ORDER_SENT" if submitted else "INSUFFICIENT_CAPITAL"
         self.state["phase2"].update({"status": phase2_status, "allocation_pct": round(allocation * 100) if submitted else 0})
         self.state["phase2_processed"] = True
-        self.state["stage"] = "POSITION_OPEN"
+        self.state["stage"] = "POSITION_OPEN" if submitted or current_position else "COMPLETED"
 
     def _manage_trailing(self, position: dict[str, float]) -> None:
         price = GATEWAY.latest_trade_price(self.state["ticker"])
@@ -957,21 +1111,32 @@ class ExecutionManager:
                 self._save_state()
                 return
             try:
+                self._reconcile_pending_entry()
                 self._refresh_orders()
                 position = self._position()
-                if self.state["strategy"] == "STAR" and self.state["stage"] in {"WAIT_PREMARKET", "PREMARKET"} and self.state["phase1"]["status"] == "PENDING" and now.time() >= self._parse_et(CONFIG["execution"]["premarket_entry_time_et"]):
+                if (self.state["strategy"] == "STAR" and self.state["stage"] in {"WAIT_PREMARKET", "PREMARKET"}
+                        and self.state["phase1"]["status"] == "PENDING"
+                        and not self.state.get("entry_submission_pending")
+                        and self._parse_et(CONFIG["execution"]["premarket_entry_time_et"]) <= now.time()
+                        < self._parse_et(CONFIG["execution"]["regular_open_et"])):
                     try:
                         if not AUTOMATIC.state["enabled"]:
                             raise ValueError("Nuevas entradas automáticas desactivadas.")
-                        AUTOMATIC._entry_indicators(now)
+                        current = self._now_et()
+                        market = MARKET.snapshot(current)
+                        indicators = _derive_indicators(AUTOMATIC._entry_indicators(current, market))
+                        candidate = _eligible_results(indicators, market).get(self.state["ticker"])
+                        if not candidate or candidate["state"] != "Operable" or candidate["score_total"] < CONFIG["execution"]["score_min_premarket"]:
+                            raise ValueError("El activo no cumple los datos o la puntuación premarket.")
                     except (OSError, ValueError, RuntimeError) as error:
-                        self.state["phase1"]["status"] = "LIQUIDEZ"
-                        self.state["stage"] = "WAIT_ORB"
+                        self.state["stage"] = "PREMARKET"
                         self.state["last_error"] = str(error)
                     else:
                         self._paper_phase1()
                 if self.state["stage"] == "PREMARKET":
                     phase1_filled = any(order.get("phase") == "PHASE1" and order.get("seen_qty", 0) > 0 for order in self.state["entry_orders"])
+                    pending = self.state.get("entry_submission_pending") or {}
+                    phase1_filled = phase1_filled or bool(position and pending.get("phase") == "PHASE1")
                     if phase1_filled and now.time() < self._parse_et(CONFIG["execution"]["regular_open_et"]):
                         current_price = GATEWAY.latest_trade_price(self.state["ticker"])
                         asset = CONFIG["assets"][self.state["ticker"]]
@@ -1000,21 +1165,90 @@ class ExecutionManager:
                     self.state["regular_open_processed"] = True
                     self.state["stage"] = "WAIT_ORB" if position or self.state["strategy"] in {"STAR", "ORB"} else "COMPLETED"
                 if not self.state["hard_exit_sent"] and self.state["regular_open_processed"] and not self.state["phase2_processed"] and now.time() >= self._parse_et(CONFIG["execution"]["orb_confirm_time_et"]):
-                    if self.state["virtual_stop_triggered"]:
+                    if self.state.get("entry_submission_pending"):
+                        self.state["phase2"].update({"status": "UNCONFIRMED_ENTRY", "allocation_pct": 0})
+                        self.state["phase2_processed"] = True
+                        self.state["last_error"] = "Compra pendiente de confirmación; nuevas entradas bloqueadas."
+                    elif now.time() >= self._parse_et(CONFIG["execution"]["orb_entry_deadline_et"]):
+                        self.state["phase2"].update({"status": "WINDOW_EXPIRED", "allocation_pct": 0})
+                        self.state["phase2_processed"] = True
+                        self.state["stage"] = "POSITION_OPEN" if position else "COMPLETED"
+                        self.state["last_error"] = "La ventana ORB ha terminado a las 09:50 ET."
+                    elif self.state["virtual_stop_triggered"]:
                         self.state["phase2"].update({"status": "SKIPPED_AFTER_VIRTUAL_STOP", "allocation_pct": 0})
                         self.state["phase2_processed"] = True
                     else:
                         try:
                             if not AUTOMATIC.state["enabled"]:
-                                raise ValueError("Nuevas entradas automáticas desactivadas.")
-                            AUTOMATIC._entry_indicators(now)
-                        except (OSError, ValueError, RuntimeError) as error:
+                                raise EntryVetoError("Nuevas entradas automáticas desactivadas.")
+                            current = self._now_et()
+                            market = MARKET.snapshot(current)
+                            indicators = _derive_indicators(AUTOMATIC._entry_indicators(current, market))
+                        except EntryVetoError as error:
                             self.state["phase2"].update({"status": "LIQUIDEZ", "allocation_pct": 0})
                             self.state["phase2_processed"] = True
                             self.state["stage"] = "POSITION_OPEN" if position else "COMPLETED"
                             self.state["last_error"] = str(error)
+                        except (OSError, ValueError, RuntimeError) as error:
+                            self.state["phase2"].update({"status": "WAITING_DATA", "allocation_pct": 0})
+                            self.state["last_error"] = str(error)
                         else:
-                            self._paper_phase2(now)
+                            can_switch = not position and not self.state["entry_orders"]
+                            tickers = list(CONFIG["assets"]) if can_switch else [self.state["ticker"]]
+                            rejected = self.state.setdefault("orb_rejected", {})
+                            assessment_error = None
+                            try:
+                                if not isinstance(rejected, dict):
+                                    raise ValueError("Estado de descartes ORB inválido.")
+                                candidates, missing = _orb_candidates(indicators, market, rejected, tickers)
+                            except (KeyError, TypeError, ValueError) as error:
+                                assessment_error = str(error)
+                                candidates, missing = {}, []
+                                logging.getLogger(__name__).error("Evaluación ORB bloqueada: %s", error)
+                            self._save_state()
+                            ticker = _recommend(candidates, indicators)
+                            if ticker is None:
+                                status = "EVALUATION_ERROR" if assessment_error else "WAITING_DATA" if missing else "LIQUIDEZ"
+                                self.state["phase2"].update({"status": status, "allocation_pct": 0})
+                                self.state["last_error"] = assessment_error or ("Faltan datos ORB." if missing else "Ningún activo cumple los criterios ORB.")
+                                if not missing:
+                                    self.state["phase2_processed"] = True
+                                    self.state["stage"] = "POSITION_OPEN" if position else "COMPLETED"
+                            else:
+                                if ticker != self.state["ticker"]:
+                                    self.state["ticker"] = ticker
+                                    self.state["strategy"] = "ORB"
+                                    self.state["mode_label"] = self._label("ORB")
+                                    self.state["phase1"]["status"] = "NOT_REQUIRED"
+                                self.state["score_total"] = candidates[ticker]["score_total"]
+                                try:
+                                    self._paper_phase2(self._now_et())
+                                except EntryDataUnavailableError as error:
+                                    self.state["phase2"]["status"] = "WAITING_DATA"
+                                    self.state["last_error"] = str(error)
+                                except EntryConditionError as error:
+                                    rejected[ticker] = str(error)
+                                    self.state["last_error"] = str(error)
+                                    if not can_switch:
+                                        self.state["phase2"]["status"] = "LIQUIDEZ"
+                                        self.state["phase2_processed"] = True
+                                        self.state["stage"] = "POSITION_OPEN" if position else "COMPLETED"
+                                except EntryVetoError as error:
+                                    self.state["phase2"]["status"] = "LIQUIDEZ"
+                                    self.state["phase2_processed"] = True
+                                    self.state["stage"] = "POSITION_OPEN" if position else "COMPLETED"
+                                    self.state["last_error"] = str(error)
+                                except (OSError, ValueError, RuntimeError, APIError, RequestException) as error:
+                                    self.state["last_error"] = str(error)
+                                    if not self.state.get("entry_submission_pending"):
+                                        self.state["phase2"]["status"] = "ENTRY_ERROR"
+                                        self.state["phase2_processed"] = True
+                                        self.state["stage"] = "POSITION_OPEN" if position else "COMPLETED"
+                                if can_switch and self.state["phase2"]["status"] in {"NO_CONFIRMATION", "LIQUIDEZ", "INSUFFICIENT_CAPITAL"} and self.state["phase2_processed"]:
+                                    rejected[ticker] = "Los datos finales no cumplen los criterios ORB."
+                                    self.state["phase2_processed"] = False
+                                    self.state["stage"] = "WAIT_ORB"
+                                    self._save_state()
                 position = self._position()
                 if position and self.state["regular_open_processed"] and not self.state["hard_exit_sent"]:
                     self._manage_trailing(position)
@@ -1068,6 +1302,8 @@ class AutomaticManager:
             "last_status": stored.get("last_status", "Esperando activación"),
             "last_error": stored.get("last_error"),
             "last_scores": stored.get("last_scores"),
+            "orb_evaluation_date": stored.get("orb_evaluation_date"),
+            "orb_rejected": stored.get("orb_rejected", {}),
             "source": "auto_indicators.json",
         }
 
@@ -1125,13 +1361,13 @@ class AutomaticManager:
                 raise FileNotFoundError(f"No existe {self.indicators_path}.")
         return self._validate_indicators(payload)
 
-    def _validate_indicators(self, payload: Any) -> dict[str, Any]:
+    def _validate_indicators(self, payload: Any, *, per_asset: bool = False) -> dict[str, Any]:
         if isinstance(payload, dict) and isinstance(payload.get("indicators"), dict):
             payload = payload["indicators"]
         if not isinstance(payload, dict):
             raise ValueError("La fuente automática debe contener un objeto JSON de indicadores.")
 
-        required = FRED_INDICATOR_FIELDS | LIVE_INDICATOR_FIELDS
+        required = FRED_INDICATOR_FIELDS if per_asset else FRED_INDICATOR_FIELDS | LIVE_INDICATOR_FIELDS
         missing = sorted(key for key in required if key not in payload)
         if missing:
             raise ValueError(f"Indicadores automáticos faltantes: {', '.join(missing[:12])}")
@@ -1172,8 +1408,10 @@ class AutomaticManager:
         if not EXECUTION.recovery_checked or EXECUTION.recovery_error:
             raise ValueError(EXECUTION.recovery_error or "Reconciliación Paper pendiente; entradas bloqueadas.")
         payload = self._read_local_payload(now)
-        if payload.get("veto_breaking_news") is not False or self.state.get("breaking_veto") is True:
-            raise ValueError("Veto de noticias activo.")
+        if payload.get("veto_breaking_news") is True or self.state.get("breaking_veto") is True:
+            raise EntryVetoError("Veto de noticias activo.")
+        if payload.get("veto_breaking_news") is not False:
+            raise ValueError("Estado del veto de noticias no disponible.")
         if payload.get("macro_complete") is False:
             raise ValueError("Estudio macro incompleto; mantener LIQUIDEZ.")
         report = COLLECTOR.report_result()
@@ -1183,15 +1421,15 @@ class AutomaticManager:
             raise ValueError("Fecha del radar de noticias no disponible.") from error
         if report_at.tzinfo is None or report_at.astimezone(ZoneInfo("America/New_York")).date() != now.date():
             raise ValueError("El radar de noticias no está actualizado a la sesión ET actual.")
+        if report.get("veto_breaking_news") is True:
+            raise EntryVetoError("Veto de noticias activo.")
         if report.get("veto_breaking_news") is not False:
-            raise ValueError("Veto de noticias activo o no disponible.")
+            raise ValueError("Estado del veto del radar no disponible.")
         rss_urls = CONFIG["macro_sources"]["rss_urls"]
         if report.get("alpaca_warning") and len(report.get("rss_warnings", [])) >= len(rss_urls):
             raise ValueError("No hay noticias Alpaca ni RSS oficiales disponibles.")
         market = market if market is not None else MARKET.snapshot(now)
-        if any(market["symbols"][ticker]["last_price"] is None for ticker in CONFIG["assets"]):
-            raise ValueError("Falta una operación reciente de Alpaca; entradas bloqueadas.")
-        return self._validate_indicators(_with_live_indicators(payload, market))
+        return self._validate_indicators(_with_live_indicators(payload, market), per_asset=True)
 
     def _tick(self, force: bool = False) -> None:
         with self.lock:
@@ -1220,12 +1458,20 @@ class AutomaticManager:
             self._save()
             return
         if self.state.get("last_entry_session") == session:
-            self.state["last_status"] = "LIQUIDEZ"
-            self.state["last_error"] = "Ya se intentó una entrada automática en esta sesión."
+            if EXECUTION._is_active():
+                self.state["last_status"] = "Ejecución activa; esperando o supervisando posición"
+            else:
+                self.state["last_status"] = "LIQUIDEZ"
+                self.state["last_error"] = "Ya se evaluó o intentó una entrada automática en esta sesión."
             self._save()
             return
         evaluation = EXECUTION._parse_et(CONFIG["execution"]["premarket_entry_time_et"])
         if not force and now.time() < evaluation:
+            return
+        if now.time() >= EXECUTION._parse_et(CONFIG["execution"]["orb_entry_deadline_et"]):
+            self.state["last_status"] = "LIQUIDEZ"
+            self.state["last_error"] = "La ventana para iniciar una ejecución ha terminado."
+            self._save()
             return
         connection = GATEWAY.status()
         if not connection["configured"] or not connection["paper"]:
@@ -1242,18 +1488,36 @@ class AutomaticManager:
             try:
                 market = MARKET.snapshot(now)
                 indicators = _derive_indicators(self._entry_indicators(now, market))
+            except EntryVetoError as error:
+                if now.time() >= EXECUTION._parse_et(CONFIG["execution"]["orb_confirm_time_et"]):
+                    self.state["last_entry_session"] = session
+                self.state["last_status"] = "LIQUIDEZ"
+                self.state["last_error"] = str(error)
+                self._save()
+                return
             except (OSError, ValueError, json.JSONDecodeError, RuntimeError) as error:
                 self.state["last_status"] = "LIQUIDEZ"
                 self.state["last_error"] = str(error)
                 self._save()
                 return
-            results = {ticker: calculate_asset(ticker, indicators) for ticker in CONFIG["assets"]}
-            _market_results(results, market)
+            rejected: dict[str, str] = {}
+            missing: list[str] = []
+            if now.time() >= EXECUTION._parse_et(CONFIG["execution"]["orb_confirm_time_et"]):
+                if self.state.get("orb_evaluation_date") != session:
+                    self.state["orb_evaluation_date"] = session
+                    self.state["orb_rejected"] = {}
+                rejected = self.state["orb_rejected"]
+                results, missing = _orb_candidates(indicators, market, rejected, list(CONFIG["assets"]))
+            else:
+                results = _eligible_results(indicators, market)
             ticker = _recommend(results, indicators)
             self.state["last_session"] = session
             self.state["last_evaluation_at"] = now.isoformat()
             if not ticker:
                 self.state["last_status"] = "LIQUIDEZ"
+                self.state["last_error"] = "Faltan datos ORB." if missing else "No hay activos con datos y condiciones operables."
+                if now.time() >= EXECUTION._parse_et(CONFIG["execution"]["orb_confirm_time_et"]) and not missing:
+                    self.state["last_entry_session"] = session
                 self._save()
                 return
             score = results[ticker]["score_total"]
@@ -1278,7 +1542,9 @@ class AutomaticManager:
                     return
                 self.state["last_entry_session"] = session
                 self._save()
-                result = EXECUTION.start(request, market=market)
+                result = EXECUTION.start(request, market=market, orb_rejected=rejected)
+                if not result.get("started"):
+                    self.state["last_entry_session"] = None
                 self.state["last_status"] = "Ejecución iniciada" if result.get("started") else result.get("reason", "No iniciado")
             self.state["last_error"] = None
         except Exception as error:
@@ -1950,16 +2216,8 @@ def live_analysis() -> dict[str, Any]:
         results: dict[str, dict[str, Any]] = {}
         unavailable: dict[str, list[str]] = {}
         score_expires_at: dict[str, str] = {}
-        for ticker, rules in CONFIG["experimental_score_rules"].items():
-            invalid = []
-            for rule in rules:
-                field, value = rule["field"], indicators.get(rule["field"])
-                if rule["condition"]["op"] == "truthy":
-                    valid = isinstance(value, bool)
-                else:
-                    valid = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-                if not valid:
-                    invalid.append(field)
+        for ticker in CONFIG["experimental_score_rules"]:
+            invalid = _missing_score_fields(ticker, indicators)
             if invalid:
                 unavailable[ticker] = invalid
                 continue
@@ -1985,17 +2243,41 @@ def live_analysis() -> dict[str, Any]:
             score_expires_at[ticker] = expires.isoformat()
         _market_results(results, market)
         blocked_reason = None
+        selected = None
+        orb_rejected: dict[str, str] = {}
         try:
-            AUTOMATIC._entry_indicators(now, market)
+            entry_indicators = _derive_indicators(AUTOMATIC._entry_indicators(now, market))
+            if (EXECUTION._parse_et(CONFIG["execution"]["orb_confirm_time_et"]) <= now.time()
+                    < EXECUTION._parse_et(CONFIG["execution"]["orb_entry_deadline_et"])):
+                with AUTOMATIC.lock:
+                    session_used = AUTOMATIC.state.get("last_entry_session") == now.date().isoformat()
+                    if AUTOMATIC.state.get("orb_evaluation_date") == now.date().isoformat():
+                        orb_rejected.update(AUTOMATIC.state.get("orb_rejected", {}))
+                with EXECUTION.lock:
+                    execution = dict(EXECUTION.state or {})
+                    active = EXECUTION._is_active() and execution.get("session_date_et") == now.date().isoformat()
+                tickers = list(CONFIG["assets"])
+                if active:
+                    orb_rejected.update(execution.get("orb_rejected", {}))
+                    if execution.get("entry_orders") or execution.get("position_qty") or execution.get("entry_submission_pending"):
+                        tickers = [execution["ticker"]]
+                entry_results, _ = _orb_candidates(entry_indicators, market, orb_rejected, tickers)
+                if (active and execution.get("phase2_processed")) or (not active and session_used):
+                    entry_results = {}
+            else:
+                entry_results = _eligible_results(entry_indicators, market)
+            selected = _recommend(entry_results, entry_indicators)
+            if selected is None:
+                blocked_reason = "No hay activos con datos y condiciones operables."
         except (OSError, ValueError, RuntimeError) as error:
             blocked_reason = str(error)
-        if unavailable and blocked_reason is None:
-            blocked_reason = "Faltan datos válidos para evaluar todos los activos."
-        selected = _recommend(results, indicators) if blocked_reason is None else None
         if blocked_reason:
             for result in results.values():
                 if result["state"] != "En Veto":
                     result["state"] = "Liquidez"
+        for ticker in orb_rejected:
+            if ticker in results and results[ticker]["state"] != "En Veto":
+                results[ticker]["state"] = "Liquidez"
         return {
             **response,
             "ok": True,
@@ -2004,6 +2286,7 @@ def live_analysis() -> dict[str, Any]:
             "recommendation_label": selected or "Liquidez",
             "blocked_reason": blocked_reason,
             "unavailable": unavailable,
+            "orb_rejected": orb_rejected,
             "score_expires_at_et": score_expires_at,
             "indicator_observation_dates": payload.get("indicator_observation_dates", {}),
         }

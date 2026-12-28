@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from app.alpaca_client import AlpacaGateway
 from fastapi import HTTPException
 
-from app.main import AutomaticManager, AutomaticModeRequest, DailyAutopilot, ExecutionManager, automatic_configure
+from app.main import AutomaticManager, AutomaticModeRequest, DailyAutopilot, EntryDataUnavailableError, EntryVetoError, ExecutionManager, _eligible_results, _orb_candidates, automatic_configure
 
 
 ET = ZoneInfo("America/New_York")
@@ -19,6 +19,19 @@ ET = ZoneInfo("America/New_York")
 
 def et(hour, minute):
     return datetime(2026, 12, 23, hour, minute, tzinfo=ET)
+
+
+def orb_market():
+    missing = {"last_price": None, "spread_pct": None, "ask": None, "or_complete": False, "OR_High": None, "vwap": None}
+    available = {"last_price": 100.0, "spread_pct": 0.01, "ask": 100.01, "or_complete": True, "OR_High": 99.0, "vwap": 99.5}
+    return {"symbols": {"QLD": dict(available), "TLT": dict(available), "USO": dict(missing), "KRE": dict(missing)}}
+
+
+def orb_indicators():
+    return {
+        "qld_change_pct": 0.2, "qld_above_vwap": True,
+        "tlt_change_pct": 0.2, "tlt_above_vwap": True, "cpi_pce_actual_pp": 0.2,
+    }
 
 
 class AutoSafetyTests(unittest.TestCase):
@@ -90,6 +103,8 @@ class AutoSafetyTests(unittest.TestCase):
                 "entry_orders": [],
             }
             gateway.is_fractionable.return_value = True
+            gateway.get_open_orders.return_value = []
+            gateway.get_open_positions.return_value = []
             gateway.submit_limit_buy.return_value = {"id": "entry", "legs": []}
 
             self.assertTrue(manager._submit_buy(0.5, 100.05, "PHASE1", True, native_stop_pct=-3))
@@ -117,6 +132,402 @@ class AutoSafetyTests(unittest.TestCase):
             self.assertFalse(manager._submit_buy(0.01, 100.05, "PHASE2", False))
             self.assertIn("mínimo de 1 USD", manager.state["last_error"])
             gateway.is_fractionable.assert_called_once_with("QLD")
+
+    def test_only_assets_with_complete_fresh_data_can_be_candidates(self):
+        indicators = {"qld_change_pct": 0.2, "qld_above_vwap": True, "cpi_pce_actual_pp": 0.2}
+        market = {"symbols": {
+            "QLD": {"last_price": 100, "spread_pct": 0.01},
+            "USO": {"last_price": None, "spread_pct": 0.01},
+            "KRE": {"last_price": None, "spread_pct": None},
+            "TLT": {"last_price": None, "spread_pct": None},
+        }}
+        results = _eligible_results(indicators, market)
+        self.assertEqual(list(results), ["QLD"])
+        self.assertEqual(results["QLD"]["state"], "Operable")
+        market["symbols"]["QLD"]["last_price"] = None
+        self.assertEqual(_eligible_results(indicators, market), {})
+
+    def test_orb_rejects_valid_failure_once_but_waits_for_other_assets(self):
+        indicators = orb_indicators()
+        market = orb_market()
+        market["symbols"]["QLD"]["OR_High"] = 101
+        market["symbols"]["TLT"]["last_price"] = None
+        rejected = {}
+        candidates, missing = _orb_candidates(indicators, market, rejected, ["QLD", "TLT"])
+        self.assertEqual(candidates, {})
+        self.assertEqual(missing, ["TLT"])
+        self.assertIn("QLD", rejected)
+        market["symbols"]["QLD"]["OR_High"] = 99
+        market["symbols"]["TLT"]["last_price"] = 100
+        candidates, missing = _orb_candidates(indicators, market, rejected, ["QLD", "TLT"])
+        self.assertEqual(list(candidates), ["TLT"])
+        self.assertEqual(missing, [])
+
+    def test_orb_accepts_score_equal_to_sixty(self):
+        market = orb_market()
+        with patch("app.main.calculate_asset", return_value={"state": "Operable", "score_total": 60}):
+            candidates, missing = _orb_candidates(orb_indicators(), market, {}, ["QLD"])
+        self.assertIn("QLD", candidates)
+        self.assertEqual(missing, [])
+
+    def test_orb_rejects_wide_spread_even_if_trade_is_missing(self):
+        market = orb_market()
+        market["symbols"]["QLD"].update({"last_price": None, "spread_pct": 0.1})
+        rejected = {}
+        candidates, missing = _orb_candidates(orb_indicators(), market, rejected, ["QLD"])
+        self.assertEqual(candidates, {})
+        self.assertEqual(missing, [])
+        self.assertIn("QLD", rejected)
+
+    def test_orb_missing_data_then_one_real_submission(self):
+        from app.main import ExecutionStartRequest
+
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.STATE_ROOT", Path(directory)), patch("app.main._require_entry_state"), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.GATEWAY") as gateway, \
+             patch("app.main.MARKET") as market:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.recovery_checked = True
+            gateway.status.return_value = {"configured": True}
+            gateway.is_paper = True
+            gateway.has_open_positions.return_value = False
+            gateway.get_open_orders.return_value = []
+            gateway.get_open_positions.return_value = []
+            gateway.is_fractionable.return_value = True
+            gateway.submit_limit_buy.return_value = {"id": "entry", "legs": []}
+            market.item_eligible.side_effect = lambda item: bool(item and item["last_price"] is not None and item["spread_pct"] is not None and item["spread_pct"] <= 0.08)
+            automatic.state = {"enabled": True}
+            automatic._entry_indicators.return_value = orb_indicators()
+            request = ExecutionStartRequest(
+                ticker="QLD", score_total=100, capital_usd=30, eur_per_usd=0.92,
+                indicators=orb_indicators(), mode="paper", confirmed=True,
+            )
+            with patch.object(manager, "_now_et", return_value=et(9, 40)):
+                self.assertTrue(manager.start(request, market=orb_market())["started"])
+            manager.state["regular_open_processed"] = True
+            missing = orb_market()
+            missing["symbols"]["QLD"]["last_price"] = None
+            missing["symbols"]["TLT"]["last_price"] = None
+            market.snapshot.side_effect = [missing, orb_market(), orb_market(), orb_market(), orb_market()]
+            with patch.object(manager, "_now_et", return_value=et(9, 47)), \
+                 patch.object(manager, "_refresh_orders"), patch.object(manager, "_position", return_value=None), \
+                 patch.object(manager, "_finalize_if_closed"):
+                manager._tick()
+                self.assertEqual(manager.state["phase2"]["status"], "WAITING_DATA")
+                gateway.submit_limit_buy.assert_not_called()
+                manager._tick()
+                manager._tick()
+            gateway.submit_limit_buy.assert_called_once()
+            self.assertEqual(manager.state["phase2"]["status"], "ORDER_SENT")
+            self.assertLessEqual(gateway.submit_limit_buy.call_args.args[1] * gateway.submit_limit_buy.call_args.args[2], 30)
+
+    def test_orb_waits_for_data_and_switches_only_before_any_order(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.MARKET") as market:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "mode": "paper", "stage": "WAIT_ORB", "strategy": "ORB", "ticker": "QLD",
+                "session_date_et": "2026-12-23", "regular_open_processed": True,
+                "phase2_processed": False, "virtual_stop_triggered": False, "phase1": {}, "phase2": {},
+                "hard_exit_sent": False, "entry_orders": [], "position_qty": 0,
+            }
+            manager.recovery_checked = True
+            automatic.state = {"enabled": True}
+            automatic._entry_indicators.return_value = orb_indicators()
+            first, second = orb_market(), orb_market()
+            first["symbols"]["QLD"]["OR_High"] = 101
+            first["symbols"]["TLT"]["last_price"] = None
+            second["symbols"]["QLD"]["OR_High"] = 99
+            market.snapshot.side_effect = [first, second]
+            market.item_eligible.side_effect = lambda item: bool(item and item["last_price"] is not None and item["spread_pct"] is not None and item["spread_pct"] <= 0.08)
+            def submit(_):
+                manager.state["phase2"].update({"status": "ORDER_SENT"})
+                manager.state["phase2_processed"] = True
+            with patch.object(manager, "_now_et", return_value=et(9, 47)), \
+                 patch.object(manager, "_refresh_orders"), patch.object(manager, "_position", return_value=None), \
+                 patch.object(manager, "_paper_phase2", side_effect=submit) as entry, \
+                 patch.object(manager, "_finalize_if_closed"):
+                manager._tick()
+                self.assertEqual(manager.state["phase2"]["status"], "WAITING_DATA")
+                self.assertIn("QLD", manager.state["orb_rejected"])
+                manager._tick()
+                manager._tick()
+            entry.assert_called_once()
+            self.assertEqual(manager.state["ticker"], "TLT")
+
+    def test_orb_does_not_switch_ticker_with_existing_position(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.MARKET") as market:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "mode": "paper", "stage": "WAIT_ORB", "strategy": "STAR", "ticker": "QLD",
+                "session_date_et": "2026-12-23", "regular_open_processed": True,
+                "phase2_processed": False, "virtual_stop_triggered": False, "phase2": {},
+                "hard_exit_sent": False, "entry_orders": [{"id": "existing"}],
+            }
+            manager.recovery_checked = True
+            automatic.state = {"enabled": True}
+            automatic._entry_indicators.return_value = orb_indicators()
+            snapshot = orb_market()
+            snapshot["symbols"]["QLD"]["last_price"] = None
+            market.snapshot.return_value = snapshot
+            position = {"qty": 0.1, "avg_entry_price": 100}
+            with patch.object(manager, "_now_et", return_value=et(9, 47)), \
+                 patch.object(manager, "_refresh_orders"), patch.object(manager, "_position", return_value=position), \
+                 patch.object(manager, "_paper_phase2") as entry, patch.object(manager, "_manage_trailing") as stop, \
+                 patch.object(manager, "_finalize_if_closed"):
+                manager._tick()
+            entry.assert_not_called()
+            stop.assert_called_once_with(position)
+            self.assertEqual(manager.state["ticker"], "QLD")
+            self.assertEqual(manager.state["phase2"]["status"], "WAITING_DATA")
+
+    def test_orb_order_is_not_sent_if_deadline_passes_during_validation(self):
+        with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {"capital_usd": 30, "ticker": "QLD", "session_id": "test", "entry_orders": []}
+            gateway.is_fractionable.return_value = True
+            gateway.get_open_orders.return_value = []
+            gateway.get_open_positions.return_value = []
+            with patch.object(manager, "_now_et", side_effect=[et(9, 49).replace(second=59), et(9, 50)]):
+                with self.assertRaisesRegex(RuntimeError, "ventana"):
+                    manager._submit_buy(1, 100, "PHASE2", False)
+            gateway.submit_limit_buy.assert_not_called()
+            self.assertIsNone(manager.state["entry_submission_pending"])
+
+    def test_orb_order_is_not_sent_if_market_data_expires_before_submission(self):
+        with TemporaryDirectory() as directory, patch("app.main.AUTOMATIC") as automatic, \
+             patch("app.main.MARKET") as market, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "ticker": "QLD", "session_id": "test", "capital_usd": 30, "strategy": "ORB",
+                "phase2": {}, "entry_orders": [], "position_qty": 0, "position_fraction": 0,
+            }
+            automatic.state = {"enabled": True}
+            automatic._entry_indicators.return_value = orb_indicators()
+            gateway.is_fractionable.return_value = True
+            gateway.get_open_orders.return_value = []
+            gateway.get_open_positions.return_value = []
+            market.item_eligible.return_value = True
+            stale = orb_market()
+            stale["symbols"]["QLD"]["last_price"] = None
+            market.snapshot.side_effect = [orb_market(), orb_market(), stale]
+            with patch.object(manager, "_now_et", return_value=et(9, 47)), \
+                 patch.object(manager, "_position", return_value=None):
+                with self.assertRaises(EntryDataUnavailableError):
+                    manager._paper_phase2(et(9, 47))
+            gateway.submit_limit_buy.assert_not_called()
+            self.assertIsNone(manager.state["entry_submission_pending"])
+
+    def test_uncertain_buy_is_persisted_and_never_automatically_repeated(self):
+        with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
+            path = Path(directory) / "paper.json"
+            manager = ExecutionManager(path)
+            manager.state = {
+                "capital_usd": 30, "ticker": "QLD", "session_id": "fractional-session",
+                "entry_orders": [],
+            }
+            gateway.is_fractionable.return_value = True
+            gateway.get_open_orders.return_value = []
+            gateway.get_open_positions.return_value = []
+            gateway.submit_limit_buy.side_effect = TimeoutError("resultado desconocido")
+            with self.assertRaises(TimeoutError):
+                manager._submit_buy(0.5, 100, "PHASE1", True)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["entry_submission_pending"]["phase"], "PHASE1")
+            restarted = ExecutionManager(path)
+            with self.assertRaisesRegex(RuntimeError, "no está confirmada"):
+                restarted._submit_buy(0.5, 100, "PHASE1", True)
+            gateway.submit_limit_buy.assert_called_once()
+
+    def test_existing_broker_order_blocks_first_buy(self):
+        with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {"capital_usd": 30, "ticker": "QLD", "session_id": "test", "entry_orders": []}
+            gateway.is_fractionable.return_value = True
+            gateway.get_open_orders.return_value = [{"id": "existing"}]
+            with self.assertRaisesRegex(RuntimeError, "órdenes o posiciones"):
+                manager._submit_buy(0.5, 100, "PHASE1", True)
+            gateway.submit_limit_buy.assert_not_called()
+
+    def test_confirmed_pending_buy_is_adopted_without_resubmitting(self):
+        with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            client_id = "md-abcdefghij-phase1"
+            manager.state = {
+                "ticker": "QLD", "session_id": "abcdefghij123", "entry_orders": [], "entry_fills": [],
+                "entry_submission_pending": {"phase": "PHASE1", "client_order_id": client_id},
+                "phase1": {}, "stage": "PREMARKET",
+            }
+            gateway.get_order.return_value = {
+                "id": "order", "client_order_id": client_id, "symbol": "QLD", "side": "buy",
+                "status": "filled", "filled_qty": "0.1", "filled_avg_price": "100",
+            }
+            manager._reconcile_pending_entry()
+            self.assertIsNone(manager.state["entry_submission_pending"])
+            self.assertEqual(manager.state["entry_orders"][0]["seen_qty"], 0.1)
+            self.assertEqual(manager.state["entry_fills"], [{"qty": 0.1, "price": 100}])
+            self.assertEqual(manager.state["phase1"]["status"], "ORDER_SENT")
+            gateway.submit_limit_buy.assert_not_called()
+
+    def test_confirmed_pending_orb_buy_is_reconciled_without_resubmitting(self):
+        with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            client_id = "md-abcdefghij-phase2"
+            manager.state = {
+                "ticker": "QLD", "session_id": "abcdefghij123", "entry_orders": [], "entry_fills": [],
+                "entry_submission_pending": {"phase": "PHASE2", "client_order_id": client_id},
+                "phase2": {}, "phase2_processed": False, "stage": "WAIT_ORB",
+            }
+            gateway.get_order.return_value = {
+                "id": "order", "client_order_id": client_id, "symbol": "QLD", "side": "buy",
+                "status": "filled", "filled_qty": "0.1", "filled_avg_price": "100",
+            }
+            manager._reconcile_pending_entry()
+            self.assertIsNone(manager.state["entry_submission_pending"])
+            self.assertTrue(manager.state["phase2_processed"])
+            self.assertEqual(manager.state["stage"], "POSITION_OPEN")
+            gateway.submit_limit_buy.assert_not_called()
+
+    def test_restart_reconciles_pending_filled_buy_before_checking_position(self):
+        with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway, \
+             patch("app.main._require_entry_state"):
+            path = Path(directory) / "paper.json"
+            client_id = "md-abcdefghij-phase1"
+            path.write_text(json.dumps({
+                "mode": "paper", "stage": "PREMARKET", "ticker": "QLD", "session_id": "abcdefghij123",
+                "entry_orders": [], "exit_orders": [], "stop_orders": [], "entry_fills": [], "exit_fills": [],
+                "entry_submission_pending": {"phase": "PHASE1", "client_order_id": client_id},
+                "phase1": {}, "capital_usd": 30,
+            }), encoding="utf-8")
+            manager = ExecutionManager(path)
+            gateway.status.return_value = {"configured": True, "paper": True, "connected": True}
+            gateway.get_open_orders.return_value = []
+            gateway.get_open_positions.return_value = [{"symbol": "QLD"}]
+            gateway.get_position.return_value = {"qty": 0.1, "avg_entry_price": 100}
+            gateway.get_order.return_value = {
+                "id": "order", "client_order_id": client_id, "symbol": "QLD", "side": "buy",
+                "status": "filled", "filled_qty": "0.1", "filled_avg_price": "100", "legs": [],
+            }
+            with patch.object(manager, "_now_et", return_value=et(8, 34)):
+                self.assertTrue(manager.reconcile_on_startup())
+            self.assertEqual(manager.state["entry_fills"], [{"qty": 0.1, "price": 100}])
+            self.assertIsNone(manager.state["entry_submission_pending"])
+            gateway.submit_limit_buy.assert_not_called()
+
+    def test_premarket_transient_failure_retries_without_submitting_twice(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.MARKET") as market, \
+             patch("app.main._eligible_results", return_value={"QLD": {"state": "Operable", "score_total": 85}}):
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "mode": "paper", "stage": "PREMARKET", "strategy": "STAR", "ticker": "QLD",
+                "session_date_et": "2026-12-23", "phase1": {"status": "PENDING"},
+                "entry_orders": [], "hard_exit_sent": False, "regular_open_processed": False,
+            }
+            manager.recovery_checked = True
+            automatic.state = {"enabled": True}
+            automatic._entry_indicators.side_effect = [ValueError("dato ausente"), {}]
+            market.snapshot.return_value = {}
+            with patch.object(manager, "_now_et", return_value=et(8, 34)), \
+                 patch.object(manager, "_refresh_orders"), patch.object(manager, "_position", return_value=None), \
+                 patch.object(manager, "_paper_phase1") as entry, patch.object(manager, "_finalize_if_closed"):
+                manager._tick()
+                entry.assert_not_called()
+                self.assertEqual(manager.state["phase1"]["status"], "PENDING")
+                manager._tick()
+                entry.assert_called_once()
+
+    def test_unconfirmed_buy_does_not_disable_existing_stop_monitor(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "mode": "paper", "stage": "WAIT_ORB", "strategy": "ORB", "ticker": "QLD",
+                "session_date_et": "2026-12-23", "regular_open_processed": True,
+                "phase2_processed": False, "virtual_stop_triggered": False, "phase2": {},
+                "hard_exit_sent": False, "entry_submission_pending": {"phase": "PHASE2", "client_order_id": "id"},
+            }
+            manager.recovery_checked = True
+            gateway.get_order.side_effect = TimeoutError("sin conexión")
+            position = {"qty": 1, "avg_entry_price": 100}
+            with patch.object(manager, "_now_et", return_value=et(9, 45).replace(second=1)), \
+                 patch.object(manager, "_refresh_orders"), patch.object(manager, "_position", return_value=position), \
+                 patch.object(manager, "_paper_phase2") as entry, patch.object(manager, "_manage_trailing") as stop, \
+                 patch.object(manager, "_finalize_if_closed"):
+                manager._tick()
+            entry.assert_not_called()
+            stop.assert_called_once_with(position)
+            self.assertEqual(manager.state["phase2"]["status"], "UNCONFIRMED_ENTRY")
+
+    def test_invalid_orb_state_blocks_entry_but_keeps_stop_monitor(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.MARKET") as market:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "mode": "paper", "stage": "WAIT_ORB", "strategy": "ORB", "ticker": "QLD",
+                "session_date_et": "2026-12-23", "regular_open_processed": True,
+                "phase2_processed": False, "virtual_stop_triggered": False, "phase2": {},
+                "hard_exit_sent": False, "entry_orders": [{"id": "existing"}], "orb_rejected": [],
+            }
+            manager.recovery_checked = True
+            automatic.state = {"enabled": True}
+            automatic._entry_indicators.return_value = orb_indicators()
+            market.snapshot.return_value = orb_market()
+            position = {"qty": 0.1, "avg_entry_price": 100}
+            with patch.object(manager, "_now_et", return_value=et(9, 47)), \
+                 patch.object(manager, "_refresh_orders"), patch.object(manager, "_position", return_value=position), \
+                 patch.object(manager, "_paper_phase2") as entry, patch.object(manager, "_manage_trailing") as stop, \
+                 patch.object(manager, "_finalize_if_closed"):
+                manager._tick()
+            entry.assert_not_called()
+            stop.assert_called_once_with(position)
+            self.assertEqual(manager.state["phase2"]["status"], "EVALUATION_ERROR")
+            self.assertIn("inválido", manager.state["last_error"])
+
+    def test_submit_timeout_does_not_skip_existing_stop_monitor(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.MARKET") as market, \
+             patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "mode": "paper", "stage": "WAIT_ORB", "strategy": "STAR", "ticker": "QLD",
+                "session_id": "test", "capital_usd": 30, "position_fraction": 0.5,
+                "session_date_et": "2026-12-23", "regular_open_processed": True,
+                "phase2_processed": False, "virtual_stop_triggered": False, "phase2": {},
+                "hard_exit_sent": False, "entry_orders": [{"id": "first", "phase": "PHASE1", "seen_qty": 0.1, "status": "filled"}],
+            }
+            manager.recovery_checked = True
+            automatic.state = {"enabled": True}
+            automatic._entry_indicators.return_value = orb_indicators()
+            market.snapshot.return_value = orb_market()
+            market.item_eligible.return_value = True
+            gateway.is_fractionable.return_value = True
+            gateway.submit_limit_buy.side_effect = TimeoutError("resultado desconocido")
+            position = {"qty": 0.1, "avg_entry_price": 100}
+            with patch.object(manager, "_now_et", return_value=et(9, 47)), \
+                 patch.object(manager, "_refresh_orders"), patch.object(manager, "_position", return_value=position), \
+                 patch.object(manager, "_manage_trailing") as stop, patch.object(manager, "_finalize_if_closed"):
+                manager._tick()
+            gateway.submit_limit_buy.assert_called_once()
+            stop.assert_called_once_with(position)
+            self.assertEqual(manager.state["entry_submission_pending"]["phase"], "PHASE2")
+
+    def test_orb_does_not_execute_at_or_after_0950(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}):
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {
+                "mode": "paper", "stage": "WAIT_ORB", "strategy": "ORB",
+                "session_date_et": "2026-12-23", "regular_open_processed": True,
+                "phase2_processed": False, "virtual_stop_triggered": False,
+                "phase2": {}, "hard_exit_sent": False,
+            }
+            manager.recovery_checked = True
+            with patch.object(manager, "_now_et", return_value=et(9, 50)), \
+                 patch.object(manager, "_refresh_orders"), patch.object(manager, "_position", return_value=None), \
+                 patch.object(manager, "_paper_phase2") as entry, patch.object(manager, "_finalize_if_closed"):
+                manager._tick()
+            entry.assert_not_called()
+            self.assertEqual(manager.state["phase2"]["status"], "WINDOW_EXPIRED")
 
     def test_fractional_native_stops_cover_added_position_without_truncation(self):
         with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
@@ -267,6 +678,109 @@ class AutoSafetyTests(unittest.TestCase):
             self.assertEqual(manager.state["last_status"], "LIQUIDEZ")
             execution.start.assert_not_called()
             gateway.submit_limit_buy.assert_not_called()
+
+    def test_failed_start_can_retry_without_consuming_daily_guard(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.GATEWAY") as gateway, patch("app.main.EXECUTION") as execution, \
+             patch("app.main.MARKET") as market, \
+             patch("app.main._eligible_results", return_value={"QLD": {"score_total": 85, "state": "Operable"}}):
+            manager = AutomaticManager()
+            manager.state_path = Path(directory) / "automatic.json"
+            manager.state.update({"enabled": True, "last_entry_session": None})
+            execution._now_et.return_value = et(8, 32)
+            execution._parse_et.side_effect = lambda value: datetime.strptime(value, "%H:%M:%S").time()
+            execution._is_active.return_value = False
+            execution.start.side_effect = [{"started": False, "reason": "dato cambió"}, {"started": True}]
+            gateway.status.return_value = {"configured": True, "paper": True}
+            gateway.is_trading_day.return_value = True
+            market.eligible.return_value = True
+            with patch.object(manager, "_entry_indicators", return_value={}), \
+                 patch("app.main._recommend", return_value="QLD"):
+                manager._tick(force=True)
+                self.assertIsNone(manager.state["last_entry_session"])
+                manager._tick(force=True)
+            self.assertEqual(manager.state["last_entry_session"], "2026-12-23")
+            self.assertEqual(execution.start.call_count, 2)
+
+    def test_automatic_orb_waits_for_missing_asset_and_persists_rejections(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.GATEWAY") as gateway, \
+             patch("app.main.EXECUTION") as execution, patch("app.main.MARKET") as market:
+            manager = AutomaticManager()
+            manager.state.update({"enabled": True, "last_entry_session": None})
+            execution._now_et.return_value = et(9, 47)
+            execution._parse_et.side_effect = lambda value: datetime.strptime(value, "%H:%M:%S").time()
+            execution._is_active.return_value = False
+            execution.start.return_value = {"started": True}
+            gateway.status.return_value = {"configured": True, "paper": True}
+            gateway.is_trading_day.return_value = True
+            market.eligible.return_value = True
+            market.item_eligible.side_effect = lambda item: bool(item and item["last_price"] is not None and item["spread_pct"] is not None and item["spread_pct"] <= 0.08)
+            first, second = orb_market(), orb_market()
+            first["symbols"]["QLD"]["OR_High"] = 101
+            first["symbols"]["TLT"]["last_price"] = None
+            market.snapshot.side_effect = [first, second]
+            with patch.object(manager, "_entry_indicators", return_value=orb_indicators()):
+                manager._tick()
+                self.assertIn("QLD", manager.state["orb_rejected"])
+                self.assertIsNone(manager.state["last_entry_session"])
+                restored = AutomaticManager()
+                self.assertIn("QLD", restored.state["orb_rejected"])
+                manager._tick()
+            self.assertEqual(execution.start.call_args.args[0].ticker, "TLT")
+            self.assertIn("QLD", execution.start.call_args.kwargs["orb_rejected"])
+            self.assertEqual(manager.state["last_entry_session"], "2026-12-23")
+
+    def test_paper_start_after_0945_uses_orb_candidates_not_rejected_priority(self):
+        from app.main import ExecutionStartRequest
+
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)), \
+             patch("app.main._require_entry_state"), patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.recovery_checked = True
+            gateway.status.return_value = {"configured": True}
+            gateway.is_paper = True
+            gateway.has_open_positions.return_value = False
+            request = ExecutionStartRequest(
+                ticker="TLT", score_total=100, capital_usd=30, eur_per_usd=0.92,
+                indicators=orb_indicators(), mode="paper", confirmed=True,
+            )
+            with patch.object(manager, "_now_et", return_value=et(9, 47)):
+                result = manager.start(request, market=orb_market(), orb_rejected={"QLD": "ORB no confirma"})
+            self.assertTrue(result["started"])
+            self.assertEqual(result["active"]["ticker"], "TLT")
+            self.assertIn("QLD", result["active"]["orb_rejected"])
+
+    def test_dashboard_does_not_recommend_an_orb_rejected_asset(self):
+        from app.main import AUTOMATIC, EXECUTION, live_analysis
+        from app.market_data import _empty_symbol
+
+        now = et(9, 47)
+        snapshot = orb_market()
+        snapshot["updated_at_et"] = now.isoformat()
+        for ticker, data in snapshot["symbols"].items():
+            item = _empty_symbol()
+            item.update(data)
+            if item["last_price"] is not None:
+                item.update({
+                    "bid": 100, "previous_close": 99, "score_vwap": 99.5,
+                    "quote_at": now.isoformat(), "trade_at": now.isoformat(),
+                })
+            snapshot["symbols"][ticker] = item
+        with patch("app.main.MARKET") as market, \
+             patch.object(EXECUTION, "_now_et", return_value=now), \
+             patch.object(EXECUTION, "state", None), \
+             patch.dict(AUTOMATIC.state, {"last_entry_session": None, "orb_evaluation_date": now.date().isoformat(),
+                                          "orb_rejected": {"QLD": "ORB no confirma"}}), \
+             patch.object(AUTOMATIC, "_read_local_payload", return_value={"indicators": orb_indicators()}), \
+             patch.object(AUTOMATIC, "_entry_indicators", return_value=orb_indicators()):
+            market.snapshot.return_value = snapshot
+            market.gateway.data_feed = "iex"
+            market.item_eligible.side_effect = lambda item: bool(item and item["last_price"] is not None and item["spread_pct"] is not None and item["spread_pct"] <= 0.08)
+            result = live_analysis()
+        self.assertEqual(result["recommended"], "TLT")
+        self.assertIn("QLD", result["orb_rejected"])
+        self.assertEqual(result["assets"]["QLD"]["state"], "Liquidez")
 
     def test_deactivation_blocks_forced_entry_and_cancels_pending_buys(self):
         with TemporaryDirectory() as directory, \
@@ -423,7 +937,7 @@ class AutoSafetyTests(unittest.TestCase):
         with TemporaryDirectory() as directory, \
              patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
              patch.dict("app.main.AUTOMATIC.state", {"enabled": True}), \
-             patch("app.main.AUTOMATIC._entry_indicators", side_effect=ValueError("Veto activo")):
+             patch("app.main.AUTOMATIC._entry_indicators", side_effect=EntryVetoError("Veto activo")):
             manager = ExecutionManager(Path(directory) / "paper.json")
             manager.state = {
                 "mode": "paper", "stage": "WAIT_ORB", "strategy": "ORB",
