@@ -180,7 +180,7 @@ class DecisionEngineTests(unittest.TestCase):
             self.assertEqual(first["active"]["phase1"]["status"], "FILLED")
             self.assertLessEqual(first["active"]["phase1"]["spread_pct"], 0.08)
 
-            second = manager.simulate_phase2(SimulatePhaseTwoRequest(price=101, or_high=100.5, vwap=100.7))
+            second = manager.simulate_phase2(SimulatePhaseTwoRequest(price=101, open_0930=100, close_0945=100.5, vwap=100.7))
             self.assertEqual(second["active"]["phase2"]["status"], "CONFIRMED")
             self.assertEqual(second["active"]["phase2"]["allocation_pct"], 50)
 
@@ -198,7 +198,7 @@ class DecisionEngineTests(unittest.TestCase):
             ))
             first = manager.simulate_phase1(SimulatePhaseOneRequest(bid=100, ask=100.09))
             self.assertEqual(first["active"]["phase1"]["status"], "SKIPPED_SPREAD")
-            second = manager.simulate_phase2(SimulatePhaseTwoRequest(price=100.5, or_high=100.5, vwap=99.5))
+            second = manager.simulate_phase2(SimulatePhaseTwoRequest(price=100.5, open_0930=100, close_0945=100, vwap=99.5))
             self.assertEqual(second["active"]["phase2"]["status"], "NO_CONFIRMATION")
             self.assertEqual(second["active"]["phase2"]["allocation_pct"], 0)
 
@@ -209,7 +209,7 @@ class DecisionEngineTests(unittest.TestCase):
                 ticker="KRE", score_total=60, capital_usd=7000, eur_per_usd=0.91, mode="simulation"
             ))
             self.assertEqual(started["active"]["strategy"], "ORB")
-            result = manager.simulate_phase2(SimulatePhaseTwoRequest(price=51, or_high=50.9, vwap=50.8))
+            result = manager.simulate_phase2(SimulatePhaseTwoRequest(price=51, open_0930=50, close_0945=50.9, vwap=50.8))
             self.assertEqual(result["active"]["phase2"]["status"], "CONFIRMED")
             self.assertEqual(result["active"]["phase2"]["allocation_pct"], 100)
 

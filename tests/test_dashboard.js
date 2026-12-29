@@ -46,7 +46,7 @@ test('scores remain independent and disappear when their market data expires', (
     recommended: 'QLD',
     orb_rejected: { TLT: 'ORB no confirma' },
     unavailable: { USO: ['uso_above_vwap'] },
-    quotes: { QLD: {}, TLT: { bid: 99.99, ask: 100, spread_pct: 0.01, last_price: null } },
+    quotes: { QLD: { open_0930: 98, close_0945: 99, trend_15m_bullish: true, vwap: 99, price_above_vwap: false }, TLT: { bid: 99.99, ask: 100, spread_pct: 0.01, last_price: null } },
     score_expires_at_et: {
       QLD: new Date(serverTime + 10_000).toISOString(),
       TLT: new Date(serverTime + 20_000).toISOString(),
@@ -61,6 +61,9 @@ test('scores remain independent and disappear when their market data expires', (
   assert.match(elements['#asset-grid'].innerHTML, /Precio medio orientativo: 99,995 \(no es última operación\)/);
   assert.match(elements['#asset-grid'].innerHTML, /No operable: Última operación no disponible o caducada/);
   assert.match(elements['#asset-grid'].innerHTML, /Descartado en la ventana ORB/);
+  assert.match(elements['#asset-grid'].innerHTML, /Apertura 09:30 98 · Cierre 09:45 99 · Vela alcista sí/);
+  assert.match(elements['#asset-grid'].innerHTML, /VWAP regular \(última barra completa\) 99 · Precio &gt; VWAP no/);
+  assert.match(elements['#asset-grid'].innerHTML, /Vela alcista pendiente/);
   renderPreview({
     shares: 0.123456789, limit_price: 100, estimated_max_loss_usd: 1,
     risk_budget_usd: 1, position_value_usd: 12.35, mode: 'Paper', stop_loss_pct: -3,

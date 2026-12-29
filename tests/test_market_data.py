@@ -30,11 +30,12 @@ def bars():
     def bar(hour, minute, high, low, volume, vwap):
         return SimpleNamespace(
             timestamp=NOW.replace(hour=hour, minute=minute), high=high, low=low,
-            volume=volume, vwap=vwap,
+            volume=volume, vwap=vwap, open=100, close=101,
         )
 
     return [
         bar(9, 30, 101, 98, 1, 100),
+        *[bar(9, minute, 101, 98, 1, 100) for minute in range(31, 44)],
         bar(9, 44, 105, 95, 3, 102),
         bar(9, 45, 999, 1, 2, 104),
         bar(9, 59, 110, 97, 4, 106),
@@ -70,10 +71,14 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(item["bid"], 99.99)
                 self.assertEqual(item["ask"], 100)
                 self.assertAlmostEqual(item["spread_pct"], 0.01)
-                self.assertAlmostEqual(item["vwap"], 103.8)
+                self.assertAlmostEqual(item["score_vwap"], 2338 / 23)
+                self.assertAlmostEqual(item["vwap"], 2338 / 23)
                 self.assertEqual((item["OR_High"], item["OR_Low"]), (105, 95))
                 self.assertEqual(item["previous_close"], 98)
                 self.assertTrue(item["or_complete"])
+                self.assertEqual((item["open_0930"], item["close_0945"]), (100, 101))
+                self.assertTrue(item["trend_15m_bullish"])
+                self.assertFalse(item["price_above_vwap"])
                 self.assertEqual(item["errors"], {})
                 self.assertTrue(self.market.eligible(ticker, NOW))
         for call in self.client.get_stock_bars.call_args_list:
@@ -218,6 +223,42 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(item["vwap"])
         self.assertEqual((item["OR_High"], item["OR_Low"]), (105, 95))
         self.assertIn("VWAP", item["errors"]["bars"])
+
+    async def test_missing_opening_bar_or_invalid_boundary_blocks_trend(self):
+        for incomplete in (bars()[:5] + bars()[6:], bars()):
+            if len(incomplete) == len(bars()):
+                incomplete[0].open = None
+            self.client.get_stock_bars.side_effect = lambda request: SimpleNamespace(
+                data={request.symbol_or_symbols: incomplete}
+            )
+            await self.market.refresh(NOW, PREVIOUS_DAY)
+            item = self.market.snapshot(NOW)["symbols"]["QLD"]
+            self.assertIsNone(item["trend_15m_bullish"])
+            self.assertIsNone(item["open_0930"])
+            self.assertIn("trend", item["errors"])
+
+    async def test_regular_vwap_requires_last_completed_minute(self):
+        incomplete = [bar for bar in bars() if bar.timestamp.minute != 59]
+        self.client.get_stock_bars.side_effect = lambda request: SimpleNamespace(
+            data={request.symbol_or_symbols: incomplete}
+        )
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        item = self.market.snapshot(NOW)["symbols"]["QLD"]
+        self.assertIsNone(item["vwap"])
+        self.assertIsNotNone(item["score_vwap"])
+        self.assertIn("vwap", item["errors"])
+
+    async def test_regular_vwap_expires_at_next_minute_even_if_snapshot_is_fresh(self):
+        now = NOW.replace(second=50)
+        self.client.get_stock_snapshot.side_effect = lambda request: {
+            request.symbol_or_symbols: stock_snapshot(now)
+        }
+        await self.market.refresh(now, PREVIOUS_DAY)
+        self.assertIsNotNone(self.market.snapshot(now)["symbols"]["QLD"]["vwap"])
+        item = self.market.snapshot(now + timedelta(seconds=11))["symbols"]["QLD"]
+        self.assertIsNone(item["vwap"])
+        self.assertIsNone(item["price_above_vwap"])
+        self.assertIn("vwap", item["errors"])
 
     async def test_spread_limit_is_inclusive(self):
         self.client.get_stock_snapshot.side_effect = lambda request: {

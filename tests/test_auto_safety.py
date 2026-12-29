@@ -23,7 +23,7 @@ def et(hour, minute):
 
 def orb_market():
     missing = {"last_price": None, "spread_pct": None, "ask": None, "or_complete": False, "OR_High": None, "vwap": None}
-    available = {"last_price": 100.0, "spread_pct": 0.01, "ask": 100.01, "or_complete": True, "OR_High": 99.0, "vwap": 99.5}
+    available = {"last_price": 100.0, "spread_pct": 0.01, "ask": 100.01, "or_complete": True, "OR_High": 101.0, "open_0930": 99.0, "close_0945": 100.0, "vwap": 99.5}
     return {"symbols": {"QLD": dict(available), "TLT": dict(available), "USO": dict(missing), "KRE": dict(missing)}}
 
 
@@ -150,14 +150,14 @@ class AutoSafetyTests(unittest.TestCase):
     def test_orb_rejects_valid_failure_once_but_waits_for_other_assets(self):
         indicators = orb_indicators()
         market = orb_market()
-        market["symbols"]["QLD"]["OR_High"] = 101
+        market["symbols"]["QLD"]["close_0945"] = 98
         market["symbols"]["TLT"]["last_price"] = None
         rejected = {}
         candidates, missing = _orb_candidates(indicators, market, rejected, ["QLD", "TLT"])
         self.assertEqual(candidates, {})
         self.assertEqual(missing, ["TLT"])
         self.assertIn("QLD", rejected)
-        market["symbols"]["QLD"]["OR_High"] = 99
+        market["symbols"]["QLD"]["close_0945"] = 100
         market["symbols"]["TLT"]["last_price"] = 100
         candidates, missing = _orb_candidates(indicators, market, rejected, ["QLD", "TLT"])
         self.assertEqual(list(candidates), ["TLT"])
@@ -169,6 +169,28 @@ class AutoSafetyTests(unittest.TestCase):
             candidates, missing = _orb_candidates(orb_indicators(), market, {}, ["QLD"])
         self.assertIn("QLD", candidates)
         self.assertEqual(missing, [])
+
+    def test_orb_requires_green_opening_candle_and_price_above_vwap(self):
+        for opening, closing, vwap, expected in ((99, 100, 99.5, True), (100, 99, 99.5, False),
+                                                  (99, 100, 100, False), (100, 100, 99.5, False)):
+            with self.subTest(opening=opening, closing=closing, vwap=vwap):
+                market = orb_market()
+                market["symbols"]["QLD"].update({"open_0930": opening, "close_0945": closing, "vwap": vwap})
+                rejected = {}
+                candidates, waiting = _orb_candidates(orb_indicators(), market, rejected, ["QLD"])
+                self.assertEqual("QLD" in candidates, expected)
+                self.assertEqual("QLD" in rejected, not expected)
+                self.assertEqual(waiting, [])
+
+    def test_orb_waits_for_missing_trend_or_regular_vwap(self):
+        for field in ("open_0930", "close_0945", "vwap"):
+            market = orb_market()
+            market["symbols"]["QLD"][field] = None
+            rejected = {}
+            candidates, waiting = _orb_candidates(orb_indicators(), market, rejected, ["QLD"])
+            self.assertEqual(candidates, {})
+            self.assertEqual(waiting, ["QLD"])
+            self.assertEqual(rejected, {})
 
     def test_orb_waits_for_wide_spread_then_accepts_the_limit(self):
         market = orb_market()
@@ -185,7 +207,7 @@ class AutoSafetyTests(unittest.TestCase):
 
     def test_orb_rejects_other_failed_conditions_even_with_wide_spread(self):
         market = orb_market()
-        market["symbols"]["QLD"].update({"spread_pct": 0.1, "OR_High": 101})
+        market["symbols"]["QLD"].update({"spread_pct": 0.1, "close_0945": 98})
         rejected = {}
         candidates, waiting = _orb_candidates(orb_indicators(), market, rejected, ["QLD"])
         self.assertEqual(candidates, {})
@@ -276,9 +298,9 @@ class AutoSafetyTests(unittest.TestCase):
             automatic.state = {"enabled": True}
             automatic._entry_indicators.return_value = orb_indicators()
             first, second = orb_market(), orb_market()
-            first["symbols"]["QLD"]["OR_High"] = 101
+            first["symbols"]["QLD"]["close_0945"] = 98
             first["symbols"]["TLT"]["last_price"] = None
-            second["symbols"]["QLD"]["OR_High"] = 99
+            second["symbols"]["QLD"]["close_0945"] = 100
             market.snapshot.side_effect = [first, second]
             market.item_eligible.side_effect = lambda item: bool(item and item["last_price"] is not None and item["spread_pct"] is not None and item["spread_pct"] <= 0.08)
             def submit(_):
@@ -411,6 +433,33 @@ class AutoSafetyTests(unittest.TestCase):
                     manager._paper_phase2(et(9, 47))
             gateway.submit_limit_buy.assert_not_called()
             self.assertIsNone(manager.state["entry_submission_pending"])
+
+    def test_orb_rechecks_trend_and_vwap_before_sending(self):
+        from app.main import EntryConditionError
+
+        for field, value in (("close_0945", 98), ("vwap", 101)):
+            with self.subTest(field=field), TemporaryDirectory() as directory, \
+                 patch("app.main.AUTOMATIC") as automatic, patch("app.main.MARKET") as market, \
+                 patch("app.main.GATEWAY") as gateway:
+                manager = ExecutionManager(Path(directory) / "paper.json")
+                manager.state = {
+                    "ticker": "QLD", "session_id": "test", "capital_usd": 30, "strategy": "ORB",
+                    "phase2": {}, "entry_orders": [], "position_qty": 0, "position_fraction": 0,
+                }
+                automatic.state = {"enabled": True}
+                automatic._entry_indicators.return_value = orb_indicators()
+                gateway.is_fractionable.return_value = True
+                gateway.get_open_orders.return_value = []
+                gateway.get_open_positions.return_value = []
+                market.item_eligible.return_value = True
+                changed = orb_market()
+                changed["symbols"]["QLD"][field] = value
+                market.snapshot.side_effect = [orb_market(), changed]
+                with patch.object(manager, "_now_et", return_value=et(9, 47)), \
+                     patch.object(manager, "_position", return_value=None):
+                    with self.assertRaises(EntryConditionError):
+                        manager._paper_phase2(et(9, 47))
+                gateway.submit_limit_buy.assert_not_called()
 
     def test_orb_retries_after_spread_recovers_and_submits_once(self):
         with TemporaryDirectory() as directory, patch("app.main.AUTOMATIC") as automatic, \
@@ -839,7 +888,7 @@ class AutoSafetyTests(unittest.TestCase):
             market.eligible.return_value = True
             market.item_eligible.side_effect = lambda item: bool(item and item["last_price"] is not None and item["spread_pct"] is not None and item["spread_pct"] <= 0.08)
             first, second = orb_market(), orb_market()
-            first["symbols"]["QLD"]["OR_High"] = 101
+            first["symbols"]["QLD"]["close_0945"] = 98
             first["symbols"]["TLT"]["last_price"] = None
             market.snapshot.side_effect = [first, second]
             with patch.object(manager, "_entry_indicators", return_value=orb_indicators()):

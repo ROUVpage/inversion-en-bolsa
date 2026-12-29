@@ -121,6 +121,16 @@ class EntryConditionError(ValueError):
     pass
 
 
+def _orb_conditions(item: dict[str, Any]) -> dict[str, Any]:
+    opening, closing = item.get("open_0930"), item.get("close_0945")
+    price, vwap = item.get("last_price"), item.get("vwap")
+    return {
+        "open_0930": opening, "close_0945": closing, "price": price, "vwap": vwap,
+        "trend_15m_bullish": closing > opening if opening is not None and closing is not None else None,
+        "price_above_vwap": price > vwap if price is not None and vwap is not None else None,
+    }
+
+
 def _orb_candidates(
     indicators: dict[str, Any], market: dict[str, Any], rejected: dict[str, str], tickers: list[str]
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
@@ -130,6 +140,8 @@ def _orb_candidates(
         if ticker in rejected:
             continue
         item = market["symbols"].get(ticker)
+        conditions = _orb_conditions(item or {})
+        logging.getLogger("uvicorn.error").info("Evaluación ORB %s: %s", ticker, conditions)
         result = calculate_asset(ticker, indicators)
         if result["state"] == "En Veto":
             rejected[ticker] = "Veto activo."
@@ -147,10 +159,10 @@ def _orb_candidates(
         if (result.get("conflict") or other_failures
                 or result["score_total"] < CONFIG["execution"]["score_min_orb"]):
             rejected[ticker] = "Puntuación o filtros no cumplen los criterios."
-        elif not item.get("or_complete") or item.get("OR_High") is None or item.get("vwap") is None:
+        elif conditions["trend_15m_bullish"] is None or conditions["price_above_vwap"] is None:
             waiting.append(ticker)
-        elif item["last_price"] <= item["OR_High"] or item["last_price"] <= item["vwap"]:
-            rejected[ticker] = "ORB y VWAP no confirman la entrada."
+        elif not conditions["trend_15m_bullish"] or not conditions["price_above_vwap"]:
+            rejected[ticker] = "La tendencia inicial o el VWAP no confirman la entrada."
         elif not MARKET.item_eligible(item) or spread_failures:
             waiting.append(ticker)
         elif result["state"] != "Operable":
@@ -269,7 +281,8 @@ class SimulatePhaseOneRequest(BaseModel):
 
 class SimulatePhaseTwoRequest(BaseModel):
     price: float = Field(gt=0)
-    or_high: float = Field(gt=0)
+    open_0930: float = Field(gt=0)
+    close_0945: float = Field(gt=0)
     vwap: float = Field(gt=0)
 
 
@@ -698,8 +711,10 @@ class ExecutionManager:
                 raise HTTPException(status_code=409, detail="No hay sesión de simulación activa.")
             if self.state["stage"] not in {"SIMULATION_READY", "SIMULATION_WAIT_ORB"}:
                 raise HTTPException(status_code=409, detail="La Fase 2 ya se procesó o la sesión no está lista.")
-            passed = request.price > request.or_high and request.price > request.vwap
-            phase2 = {"status": "CONFIRMED" if passed else "NO_CONFIRMATION", "or_high": request.or_high, "vwap": request.vwap, "price": request.price}
+            conditions = _orb_conditions({"open_0930": request.open_0930, "close_0945": request.close_0945,
+                                          "last_price": request.price, "vwap": request.vwap})
+            passed = conditions["trend_15m_bullish"] and conditions["price_above_vwap"]
+            phase2 = {"status": "CONFIRMED" if passed else "NO_CONFIRMATION", **conditions}
             if passed:
                 if self.state["strategy"] == "STAR" and self.state["position_fraction"] > 0:
                     allocation = CONFIG["execution"]["orb_allocation"]
@@ -980,12 +995,13 @@ class ExecutionManager:
             self.state["phase2"].update({"status": "WAITING_SPREAD" if wide else "WAITING_DATA", "allocation_pct": 0})
             self.state["last_error"] = "Spread fuera de límite." if wide else "Precio o spread ORB no verificable."
             return
-        if not market["or_complete"] or market["OR_High"] is None or market["vwap"] is None:
+        conditions = _orb_conditions(market)
+        self.state["phase2"].update(conditions)
+        logging.getLogger("uvicorn.error").info("Confirmación ORB %s: %s", self.state["ticker"], conditions)
+        if conditions["trend_15m_bullish"] is None or conditions["price_above_vwap"] is None:
             self.state["phase2"].update({"status": "NO_ORB_DATA", "allocation_pct": 0})
             return
-        or_high, vwap, price = market["OR_High"], market["vwap"], market["last_price"]
-        self.state["phase2"].update({"or_high": or_high, "vwap": vwap, "price": price})
-        confirmed = price > or_high and price > vwap
+        confirmed = conditions["trend_15m_bullish"] and conditions["price_above_vwap"]
         if not confirmed:
             self.state["phase2"].update({"status": "NO_CONFIRMATION", "allocation_pct": 0})
             self.state["phase2_processed"] = True
@@ -1020,7 +1036,8 @@ class ExecutionManager:
                 raise EntryDataUnavailableError("La cotización cambió antes del envío; se requiere una nueva lectura.")
             item = latest["symbols"][self.state["ticker"]]
             confirmed = MARKET.snapshot(self._now_et())["symbols"][self.state["ticker"]]
-            fields = ("last_price", "ask", "spread_pct", "previous_close", "score_vwap", "OR_High", "vwap", "or_complete")
+            fields = ("last_price", "ask", "spread_pct", "previous_close", "score_vwap",
+                      "open_0930", "close_0945", "vwap")
             if any(confirmed.get(field) != item.get(field) for field in fields):
                 raise EntryDataUnavailableError("Los datos cambiaron o caducaron antes del envío.")
             self.state["score_total"] = candidates[self.state["ticker"]]["score_total"]

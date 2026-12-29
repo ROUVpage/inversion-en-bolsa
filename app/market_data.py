@@ -41,7 +41,8 @@ def _fresh(timestamp: datetime | None, now: datetime) -> bool:
 def _empty_symbol() -> dict[str, Any]:
     return {
         "last_price": None, "bid": None, "ask": None, "spread_pct": None,
-        "vwap": None, "score_vwap": None, "OR_High": None, "OR_Low": None, "or_complete": False,
+        "vwap": None, "vwap_through_et": None, "score_vwap": None, "OR_High": None, "OR_Low": None, "or_complete": False,
+        "open_0930": None, "close_0945": None, "trend_15m_bullish": None, "price_above_vwap": None,
         "previous_close": None, "trade_at": None, "quote_at": None, "errors": {},
     }
 
@@ -127,6 +128,18 @@ class MarketData:
             if not premarket:
                 opening_end = start + timedelta(minutes=15)
                 opening = [bar for bar in session if _timestamp(bar.timestamp) < opening_end]
+                by_minute = {_timestamp(bar.timestamp): bar for bar in opening}
+                expected = {start + timedelta(minutes=minute) for minute in range(15)}
+                if now >= opening_end and len(opening) == 15 and set(by_minute) == expected:
+                    first = _positive(getattr(by_minute[start], "open", None))
+                    last = _positive(getattr(by_minute[opening_end - timedelta(minutes=1)], "close", None))
+                    if first is not None and last is not None:
+                        result.update({"open_0930": first, "close_0945": last,
+                                       "trend_15m_bullish": last > first})
+                    else:
+                        errors["trend"] = "Apertura o cierre de la vela de 15 minutos no disponible."
+                elif now >= opening_end:
+                    errors["trend"] = "Faltan barras completas de 09:30 a 09:45 ET."
                 highs = [_positive(getattr(bar, "high", None)) for bar in opening]
                 lows = [_positive(getattr(bar, "low", None)) for bar in opening]
                 if opening and all(value is not None for value in highs + lows):
@@ -151,7 +164,11 @@ class MarketData:
                 raise ValueError("Volumen o VWAP fuera de rango.")
             result["score_vwap"] = total_value / total_volume
             if not premarket:
-                result["vwap"] = result["score_vwap"]
+                if max(_timestamp(bar.timestamp) for bar in session) == completed - timedelta(minutes=1):
+                    result["vwap"] = result["score_vwap"]
+                    result["vwap_through_et"] = completed.isoformat()
+                else:
+                    errors["vwap"] = "VWAP regular no disponible: falta la última barra completa."
         except Exception as error:
             errors["bars"] = f"No se pudieron calcular VWAP/ORB: {error}"
             logging.getLogger(__name__).warning("%s: %s", ticker, errors["bars"])
@@ -206,9 +223,21 @@ class MarketData:
                         item[key] = None
                     item["errors"].setdefault(field, "Dato ausente o caducado.")
             if stale:
-                item.update({"vwap": None, "score_vwap": None, "OR_High": None, "OR_Low": None,
-                             "or_complete": False, "previous_close": None})
+                item.update({"vwap": None, "vwap_through_et": None, "score_vwap": None, "OR_High": None, "OR_Low": None,
+                             "or_complete": False, "previous_close": None, "open_0930": None,
+                             "close_0945": None, "trend_15m_bullish": None})
                 item["errors"]["bars"] = "Snapshot ausente o caducado."
+            elif item["vwap"] is not None:
+                try:
+                    through = _timestamp(datetime.fromisoformat(item["vwap_through_et"]))
+                except (TypeError, ValueError):
+                    through = None
+                if through != now.replace(second=0, microsecond=0):
+                    item["vwap"] = None
+                    item["vwap_through_et"] = None
+                    item["errors"]["vwap"] = "VWAP regular caducado: falta la última barra completa."
+            price, vwap = item["last_price"], item["vwap"]
+            item["price_above_vwap"] = price > vwap if price is not None and vwap is not None else None
         return state
 
     def item_eligible(self, item: dict[str, Any] | None) -> bool:
