@@ -29,7 +29,7 @@ test('scores remain independent and disappear when their market data expires', (
   vm.createContext(context);
   const file = path.join(__dirname, '..', 'app', 'static', 'app.js');
   const source = fs.readFileSync(file, 'utf8').replace(/\ninit\(\);\s*$/, '\n')
-    + '\nthis.testApi = {state, scheduleScoreExpiry, renderPreview};';
+    + '\nthis.testApi = {state, scheduleScoreExpiry, renderPreview, chartHtml};';
   vm.runInContext(source, context);
   const { state, scheduleScoreExpiry, renderPreview } = context.testApi;
   state.config = { execution: { max_spread_pct: 0.08 }, meta: { score_threshold: 60 }, assets: Object.fromEntries(['QLD', 'USO', 'TLT'].map((ticker, index) => [
@@ -64,6 +64,14 @@ test('scores remain independent and disappear when their market data expires', (
   assert.match(elements['#asset-grid'].innerHTML, /Apertura 09:30 98 · Cierre 09:45 99 · Vela alcista sí/);
   assert.match(elements['#asset-grid'].innerHTML, /VWAP regular \(última barra completa\) 99 · Precio &gt; VWAP no/);
   assert.match(elements['#asset-grid'].innerHTML, /Vela alcista pendiente/);
+  state.charts = { ok: true, mode: 'live', start_et: '2026-12-24T09:30:00-05:00', end_et: '2026-12-24T09:50:00-05:00', symbols: { QLD: [
+    { t: '2026-12-24T09:30:00-05:00', open: 100, close: 101, vwap: 100.5 },
+    { t: '2026-12-24T09:31:00-05:00', open: 101, close: 102, vwap: 101 },
+  ], TLT: [] } };
+  const chart = context.testApi.chartHtml('QLD');
+  assert.match(chart, /EN DIRECTO/);
+  assert.match(chart, /class="chart-price" points="16\.0,75\.0 32\.0,5\.0"/);
+  assert.match(context.testApi.chartHtml('TLT'), /Sin barras todavía/);
   renderPreview({
     shares: 0.123456789, limit_price: 100, estimated_max_loss_usd: 1,
     risk_budget_usd: 1, position_value_usd: 12.35, mode: 'Paper', stop_loss_pct: -3,

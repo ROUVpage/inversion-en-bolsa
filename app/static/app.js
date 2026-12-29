@@ -31,6 +31,50 @@ function setView(name) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
+const CHART_TITLES = { live: 'EN DIRECTO', window: 'VENTANA DE HOY', session: 'ÚLTIMA SESIÓN' };
+
+function chartHtml(ticker) {
+  const data = state.charts;
+  if (!data) return '<p class="chart-empty">Cargando gráfica…</p>';
+  if (!data.ok) return '<p class="chart-empty">Gráfica no disponible</p>';
+  const points = data.symbols[ticker] || [];
+  const madrid = (value) => new Date(value).toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit' });
+  const day = new Date(data.start_et).toLocaleDateString('es-ES', { timeZone: 'America/New_York', day: '2-digit', month: '2-digit' });
+  const head = `<div class="chart-head"><span class="${data.mode === 'live' ? 'chart-live' : ''}">${CHART_TITLES[data.mode]} · ${day}</span>`;
+  if (!points.length) return `${head}</div><p class="chart-empty">Sin barras todavía</p>`;
+  const start = Date.parse(data.start_et);
+  const span = Date.parse(data.end_et) - start;
+  const openPrice = Date.parse(points[0].t) === start ? points[0].open : null;
+  const values = points.flatMap((point) => [point.close, point.vwap, openPrice]).filter(Number.isFinite);
+  let low = Math.min(...values);
+  let high = Math.max(...values);
+  if (high === low) { high += 0.01; low -= 0.01; }
+  const x = (time) => ((time - start) / span * 320).toFixed(1);
+  const y = (value) => (145 - (value - low) / (high - low) * 140).toFixed(1);
+  // Cada barra se dibuja al cierre de su minuto.
+  const line = (key) => points.filter((point) => Number.isFinite(point[key]))
+    .map((point) => `${x(Date.parse(point.t) + 60000)},${y(point[key])}`).join(' ');
+  const last = points[points.length - 1];
+  const marker = x(start + 15 * 60000);
+  return `${head}<b>${formatNumber(last.close)} $</b></div>
+    <svg class="chart" viewBox="0 0 320 150" preserveAspectRatio="none" role="img" aria-label="Precio y VWAP de ${ticker}">
+      <line class="chart-marker" x1="${marker}" x2="${marker}" y1="0" y2="150"/>
+      ${openPrice == null ? '' : `<line class="chart-open" x1="0" x2="320" y1="${y(openPrice)}" y2="${y(openPrice)}"/>`}
+      <polyline class="chart-vwap" points="${line('vwap')}"/>
+      <polyline class="chart-price" points="${line('close')}"/>
+    </svg>
+    <div class="chart-axis"><span>${madrid(data.start_et)}</span><span>${formatNumber(low)} – ${formatNumber(high)} $</span><span>${madrid(data.end_et)} Madrid</span></div>`;
+}
+
+async function loadCharts() {
+  try {
+    state.charts = await api('/api/charts');
+  } catch (error) {
+    state.charts = { ok: false, error: error.message };
+  }
+  $$('[data-chart]').forEach((host) => { host.innerHTML = chartHtml(host.dataset.chart); });
+}
+
 function renderAssets(results = null, pending = false, quotes = {}, observationDates = {}, unavailable = {}, calculatedAt = null) {
   const assets = state.config.assets;
   const entries = Object.entries(assets);
@@ -65,6 +109,7 @@ function renderAssets(results = null, pending = false, quotes = {}, observationD
     return `<article class="asset-card ${selected ? 'is-recommended' : ''} ${stateName === 'En Veto' ? 'is-veto' : ''}">
       <div class="asset-top"><div class="ticker-name"><strong>${ticker}</strong><small>${asset.name}</small></div><span class="priority">${asset.priority}.º</span></div>
       <div class="asset-top"><span class="state-tag ${stateClass}">${stateName}</span>${selected ? '<span class="soft-tag">SELECCIÓN</span>' : ''}</div>
+      <div class="chart-box" data-chart="${ticker}">${chartHtml(ticker)}</div>
       <div class="score-row"><div class="score-value">${scoreDisplay}<span> / 100</span></div><div class="score-caption">${result ? `${result.score_indicative ? 'Orientativa (precio medio bid/ask) · ' : ''}Impulso ${result.scores.us} · VWAP ${result.scores.partners} · FRED ${result.scores.context}` : 'sin evaluar'}</div></div>
       <div class="score-track"><div class="score-fill ${fillClass}" style="width:${width}%"></div></div>
       <div class="card-foot"><span>${market ? `Bid ${marketValue(market.bid)} · Ask ${marketValue(market.ask)}` : (result?.conflict ? 'Conflicto → score 0' : vetoLabel ? 'Veto automático' : result?.microstructure_failures?.length ? 'Filtro pendiente' : 'Retorno guía')}</span><b>${vetoLabel || asset.expected_return}</b></div>
@@ -704,6 +749,8 @@ async function init() {
     setInterval(loadCollectorStatus, 5000);
     await loadAccountSummary();
     await loadTracker();
+    loadCharts();
+    setInterval(loadCharts, 10000);
     await refreshLiveAnalysis();
     setInterval(refreshLiveAnalysis, 30000);
     setInterval(loadStatus, 30000);

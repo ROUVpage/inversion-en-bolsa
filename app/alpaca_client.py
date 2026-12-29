@@ -219,6 +219,29 @@ class AlpacaGateway:
         )
         return any(session.date == trading_day for session in calendar)
 
+    def market_sessions(self, start: date, end: date) -> list[tuple[date, datetime]]:
+        from alpaca.trading.requests import GetCalendarRequest
+
+        calendar = self._trading_client().get_calendar(GetCalendarRequest(start=start, end=end))
+        market_tz = ZoneInfo("America/New_York")
+        return [
+            (item.date, item.close.replace(tzinfo=market_tz) if item.close.tzinfo is None
+             else item.close.astimezone(market_tz))
+            for item in calendar
+        ]
+
+    def bars_between(self, tickers: list[str], start: datetime, end: datetime) -> dict[str, list[Any]]:
+        from alpaca.data.requests import StockBarsRequest
+        from alpaca.data.timeframe import TimeFrame
+
+        response = self._market_data_client().get_stock_bars(
+            StockBarsRequest(
+                symbol_or_symbols=tickers, start=start, end=end,
+                timeframe=TimeFrame.Minute, feed=self._data_feed_value(),
+            )
+        )
+        return response.data
+
     def market_close_et(self, trading_day: date) -> datetime | None:
         from alpaca.trading.requests import GetCalendarRequest
 

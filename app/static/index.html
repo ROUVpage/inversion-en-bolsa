@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=2">
+  <link rel="stylesheet" href="/static/styles.css?v=3">
 </head>
 <body>
   <div class="app-shell">
@@ -81,7 +81,8 @@
           <button class="button button-primary" data-goto="calculator">Evaluar señales <span aria-hidden="true">↗</span></button>
         </section>
 
-        <div class="section-line live-analysis-heading"><h2>Universo operable</h2><div class="live-analysis-status"><span id="live-analysis-indicator" class="live-analysis-dot" title="Análisis continuo: iniciando"></span><span id="live-analysis-status">Análisis continuo: iniciando</span><small id="live-analysis-updated"></small></div></div>
+        <div class="section-line live-analysis-heading"><h2>Gráficas del mercado</h2><div class="live-analysis-status"><span id="live-analysis-indicator" class="live-analysis-dot" title="Análisis continuo: iniciando"></span><span id="live-analysis-status">Análisis continuo: iniciando</span><small id="live-analysis-updated"></small></div></div>
+        <p class="chart-legend"><span class="legend-price">Precio</span><span class="legend-vwap">VWAP</span><span class="legend-open">Apertura 09:30</span><span class="legend-marker">09:45 ET</span> · barras de 1 minuto (IEX)</p>
         <section class="asset-grid" id="asset-grid" aria-live="polite"></section>
         <p id="market-data-status" class="execution-note"></p>
         <section class="below-grid">

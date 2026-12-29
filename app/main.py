@@ -27,6 +27,7 @@ from requests.exceptions import RequestException
 from app.alpaca_client import AlpacaGateway
 from app.auth import AuthenticationMiddleware
 from app.auto_scheduler import AutoScheduler, radar_delay
+from app.charts import ChartData
 from app.macro_daily_report import FRED_INDICATOR_FIELDS, LIVE_INDICATOR_FIELDS, MacroDailyReport
 from app.market_data import MAX_DATA_AGE_SECONDS, MarketData
 from app.state_directory import CRITICAL_STATE_FILES, read_state, state_directory, validate_state_directory
@@ -41,6 +42,7 @@ STATIC_PATH = ROOT / "app" / "static"
 CONFIG: dict[str, Any] = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 GATEWAY = AlpacaGateway(CONFIG)
 MARKET = MarketData(GATEWAY, list(CONFIG["assets"]), CONFIG["execution"]["max_spread_pct"])
+CHARTS = ChartData(GATEWAY, list(CONFIG["assets"]))
 
 
 def _with_live_indicators(
@@ -2352,6 +2354,15 @@ def simulated_deposit(request: SimulatedDepositRequest) -> dict[str, Any]:
 @app.get("/api/autopilot")
 def autopilot_status() -> dict[str, Any]:
     return AUTOPILOT.snapshot()
+
+
+@app.get("/api/charts")
+def market_charts() -> dict[str, Any]:
+    try:
+        return CHARTS.snapshot(EXECUTION._now_et())
+    except Exception as error:
+        logging.getLogger("uvicorn.error").warning("Gráficas no disponibles: %s", error)
+        return {"ok": False, "error": str(error)}
 
 
 @app.get("/api/collector")
