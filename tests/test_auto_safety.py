@@ -31,10 +31,39 @@ def orb_indicators():
     return {
         "qld_change_pct": 0.2, "qld_above_vwap": True,
         "tlt_change_pct": 0.2, "tlt_above_vwap": True, "cpi_pce_actual_pp": 0.2,
+        "hy_spread_change_bps": 0, "us10y_fred_change_bps": 0, "wti_fred_change_pct": 0,
     }
 
 
 class AutoSafetyTests(unittest.TestCase):
+    def test_entry_needs_both_score_and_mandatory_requirements(self):
+        high = {**orb_indicators(), "qld_news_score": 35}
+        low = {**orb_indicators(), "hy_spread_change_bps": 1, "qld_news_score": 10}
+        cases = [
+            ("score and requirements", high, {}, True),
+            ("red candle", high, {"close_0945": 98}, False),
+            ("below vwap", high, {"vwap": 100.5}, False),
+            ("score below threshold", low, {}, False),
+        ]
+        for name, indicators, changes, enters in cases:
+            with self.subTest(name):
+                market = orb_market()
+                market["symbols"]["QLD"].update(changes)
+                candidates, _ = _orb_candidates(indicators, market, {}, ["QLD"])
+                self.assertEqual("QLD" in candidates, enters)
+
+    def test_news_veto_blocks_entry_despite_high_score(self):
+        indicators = {**orb_indicators(), "qld_news_score": 35}
+        self.assertEqual(_eligible_results(indicators, orb_market())["QLD"]["score_total"], 100)
+        with TemporaryDirectory() as directory, patch("app.main._require_entry_state"), \
+             patch("app.main.EXECUTION.recovery_checked", True), patch("app.main.EXECUTION.recovery_error", None):
+            manager = AutomaticManager()
+            manager.indicators_path = Path(directory) / "auto_indicators.json"
+            manager.indicators_path.write_text(json.dumps({
+                "updated_at_et": et(9, 46).isoformat(), "veto_breaking_news": True, "indicators": indicators,
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(EntryVetoError, "Veto de noticias"):
+                manager._entry_indicators(et(9, 47), orb_market())
     def test_corrupt_paper_state_does_not_reset_execution(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "paper_execution.json"
@@ -134,9 +163,9 @@ class AutoSafetyTests(unittest.TestCase):
             gateway.is_fractionable.assert_called_once_with("QLD")
 
     def test_only_assets_with_complete_fresh_data_can_be_candidates(self):
-        indicators = {"qld_change_pct": 0.2, "qld_above_vwap": True, "cpi_pce_actual_pp": 0.2}
+        indicators = orb_indicators()
         market = {"symbols": {
-            "QLD": {"last_price": 100, "spread_pct": 0.01},
+            "QLD": {"last_price": 100, "spread_pct": 0.01, "vwap": 99.5},
             "USO": {"last_price": None, "spread_pct": 0.01},
             "KRE": {"last_price": None, "spread_pct": None},
             "TLT": {"last_price": None, "spread_pct": None},
@@ -222,7 +251,7 @@ class AutoSafetyTests(unittest.TestCase):
         candidates, waiting = _orb_candidates(indicators, market, rejected, ["QLD"])
         self.assertEqual(candidates, {})
         self.assertEqual(waiting, [])
-        self.assertEqual(rejected["QLD"], "Veto activo.")
+        self.assertIn("Veto activo: NFP", rejected["QLD"])
 
     def test_uso_waits_for_its_stricter_spread_limit(self):
         market = orb_market()
@@ -230,6 +259,7 @@ class AutoSafetyTests(unittest.TestCase):
         indicators = {
             "uso_change_pct": 0.1, "uso_above_vwap": True,
             "wti_fred_change_pct": 0.1, "uso_spread_pct": 0.05,
+            "hy_spread_change_bps": 0, "cpi_pce_actual_pp": 0.2,
         }
         rejected = {}
         candidates, waiting = _orb_candidates(indicators, market, rejected, ["USO"])

@@ -37,7 +37,8 @@ test('scores remain independent and disappear when their market data expires', (
   ])) };
   const asset = (ticker) => ({
     ticker, state: 'Operable', score_total: 65,
-    scores: { us: 35, partners: 0, context: 30 }, microstructure: [], vetoes: [],
+    macro_score: 45, news_score: 20, news_headlines: { positive: 4, negative: 3 }, microstructure: [], vetoes: [],
+    requirements: { threshold: 60, trend_15m_bullish: true, barras_15m: '11/15', price_above_vwap: false, veto_noticias: false, spread_ok: true, blocked_reasons: ['El precio no está por encima del VWAP.'] },
   });
   const serverTime = Date.parse('2026-12-24T12:30:00Z');
   const result = {
@@ -54,6 +55,9 @@ test('scores remain independent and disappear when their market data expires', (
   };
   state.latest = result;
   scheduleScoreExpiry(result, 0);
+  assert.match(elements['#asset-grid'].innerHTML, /macro_score 45\/65 · news_score 20\/35/);
+  assert.match(elements['#asset-grid'].innerHTML, /price &gt; vwap no · veto_noticias no · spread_ok sí/);
+  assert.match(elements['#asset-grid'].innerHTML, /Bloqueo: El precio no está por encima del VWAP\./);
   assert.match(elements['#asset-grid'].innerHTML, /65<span> \/ 100/);
   assert.match(elements['#asset-grid'].innerHTML, /—<span> \/ 100/);
   assert.match(elements['#asset-grid'].innerHTML, /Datos pendientes/);

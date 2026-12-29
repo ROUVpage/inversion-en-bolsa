@@ -149,7 +149,7 @@ class FredReportTests(unittest.TestCase):
              patch("app.main.COLLECTOR.report_result", return_value=radar):
             live = _derive_indicators(manager._entry_indicators(now, market))
         qld = calculate_asset("QLD", live)
-        self.assertEqual(qld["score_total"], 100)
+        self.assertEqual((qld["macro_score"], qld["score_total"]), (45, 62))
         self.assertEqual(qld["state"], "Operable")
         self.assertTrue(qld["unverified_vetoes"])
 

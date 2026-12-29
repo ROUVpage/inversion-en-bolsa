@@ -201,7 +201,7 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         request = self.client.get_stock_bars.call_args.args[0]
         self.assertEqual(request.start.replace(tzinfo=timezone.utc).astimezone(ET), now.replace(hour=4, minute=0))
         item = self.market.snapshot(now)["symbols"]["QLD"]
-        self.assertIsNone(item["vwap"])
+        self.assertAlmostEqual(item["vwap"], 101.5)
         self.assertAlmostEqual(item["score_vwap"], 101.5)
         self.assertIsNone(item["OR_High"])
         self.assertFalse(item["or_complete"])
@@ -319,6 +319,8 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
             request.symbol_or_symbols: stock_snapshot(bid=None if request.symbol_or_symbols == "QLD" else 99.99)
         }
         await self.market.refresh(NOW, PREVIOUS_DAY)
+        for item in self.market.state["symbols"].values():
+            item["vwap"] = 100.0
         market = self.market.snapshot(NOW)
         with Path("auto_indicators.example.json").open(encoding="utf-8") as file:
             indicators = json.load(file)["indicators"]
@@ -455,8 +457,9 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
              patch("app.main.COLLECTOR.report_result", return_value=report):
             result = live_analysis()
         self.assertTrue(result["ok"])
-        self.assertEqual(set(result["assets"]), {"QLD", "USO", "TLT"})
-        self.assertEqual(result["unavailable"]["KRE"], ["hy_spread_change_bps"])
+        self.assertEqual(set(result["assets"]), {"TLT"})
+        for ticker in ("QLD", "USO", "KRE"):
+            self.assertEqual(result["unavailable"][ticker], ["hy_spread_change_bps"])
         self.assertIsNone(result["recommended"])
 
     async def test_stale_snapshot_hides_every_score_and_veto_keeps_entries_blocked(self):

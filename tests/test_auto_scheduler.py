@@ -40,7 +40,7 @@ class RadarIntervalTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "app").mkdir()
-            for name in ("macro_daily_report.py", "alpaca_client.py", "state_directory.py"):
+            for name in ("macro_daily_report.py", "alpaca_client.py", "state_directory.py", "news_sentiment.py"):
                 shutil.copy2(project / "app" / name, root / "app" / name)
             (root / "config_macro.json").write_text(json.dumps({
                 "macro_sources": {"rss_urls": [], "alpaca_news": False}
@@ -125,7 +125,7 @@ class RadarIntervalTests(unittest.TestCase):
             (root / "app").mkdir()
             state = root / "state"
             state.mkdir()
-            for name in ("macro_daily_report.py", "alpaca_client.py", "state_directory.py"):
+            for name in ("macro_daily_report.py", "alpaca_client.py", "state_directory.py", "news_sentiment.py"):
                 shutil.copy2(project / "app" / name, root / "app" / name)
             (root / "config_macro.json").write_text(json.dumps({
                 "macro_sources": {"rss_urls": [], "alpaca_news": False}

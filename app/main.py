@@ -30,6 +30,7 @@ from app.auto_scheduler import AutoScheduler, radar_delay
 from app.charts import ChartData
 from app.macro_daily_report import FRED_INDICATOR_FIELDS, LIVE_INDICATOR_FIELDS, MacroDailyReport
 from app.market_data import MAX_DATA_AGE_SECONDS, MarketData
+from app.news_sentiment import NEWS_MAX_POINTS, NEWS_NEUTRAL_POINTS
 from app.state_directory import CRITICAL_STATE_FILES, read_state, state_directory, validate_state_directory
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +65,9 @@ def _with_live_indicators(
             price > vwap if price is not None and vwap is not None else None
         )
     indicators["uso_spread_pct"] = symbols["USO"]["spread_pct"]
+    if payload.get("news_date_et") == EXECUTION._now_et().date().isoformat():
+        for ticker, news in (payload.get("news_scores") or {}).items():
+            indicators[f"{ticker.lower()}_news_score"] = news.get("score")
     return {**payload, "indicators": indicators} if nested else indicators
 
 
@@ -108,7 +112,55 @@ def _eligible_results(indicators: dict[str, Any], market: dict[str, Any]) -> dic
         and MARKET.item_eligible(market["symbols"].get(ticker))
     }
     _market_results(results, market)
+    for ticker, result in results.items():
+        item = market["symbols"][ticker]
+        price, vwap = item.get("last_price"), item.get("vwap")
+        if (price is None or vwap is None or price <= vwap) and result["state"] == "Operable":
+            result["state"] = "Liquidez"
+            result.setdefault("microstructure_failures", []).append("Precio no confirmado sobre el VWAP.")
     return results
+
+
+def _entry_requirements(
+    ticker: str, result: dict[str, Any], item: dict[str, Any], news_veto: bool | None, now: datetime
+) -> dict[str, Any]:
+    """Estado de cada requisito obligatorio y motivos exactos de bloqueo."""
+    rules = CONFIG["execution"]
+    premarket = now.time() < EXECUTION._parse_et(rules["regular_open_et"])
+    threshold = rules["score_min_premarket" if premarket else "score_min_orb"]
+    conditions = _orb_conditions(item)
+    spread = item.get("spread_pct")
+    limit = min([rules["max_spread_pct"]] + [
+        rule["value"] for rule in CONFIG["assets"][ticker].get("microstructure", [])
+        if rule["field"] == f"{ticker.lower()}_spread_pct" and rule.get("op") == "lte"
+    ])
+    spread_ok = None if spread is None else spread <= limit
+    reasons = []
+    if news_veto is not False:
+        reasons.append("Veto de noticias activo." if news_veto else "Estado del veto de noticias no disponible.")
+    reasons.extend(f"Veto: {label}" for label in result.get("vetoes", []))
+    if not premarket:
+        if conditions["trend_15m_bullish"] is None:
+            reasons.append(conditions["motivo_vela"] or "Vela 09:30–09:45 pendiente.")
+        elif not conditions["trend_15m_bullish"]:
+            reasons.append("Vela 09:30–09:45 no alcista.")
+    if conditions["price_above_vwap"] is None:
+        reasons.append("Precio o VWAP no disponible.")
+    elif not conditions["price_above_vwap"]:
+        reasons.append("El precio no está por encima del VWAP.")
+    if not spread_ok:
+        reasons.append("Spread no disponible." if spread is None else f"Spread {spread:.4f}% fuera del límite {limit}%.")
+    score = result.get("score_total")
+    if score is not None and score >= 0 and score < threshold:
+        reasons.append(f"Nota {score} inferior al umbral {threshold}.")
+    return {
+        "trend_15m_bullish": None if premarket else conditions["trend_15m_bullish"],
+        "barras_15m": conditions["barras_15m"],
+        "price_above_vwap": conditions["price_above_vwap"],
+        "vwap_lag_min": conditions["vwap_lag_min"],
+        "veto_noticias": news_veto, "spread_ok": spread_ok,
+        "threshold": threshold, "blocked_reasons": reasons,
+    }
 
 
 class EntryVetoError(ValueError):
@@ -147,8 +199,12 @@ def _orb_candidates(
         conditions = _orb_conditions(item or {})
         logging.getLogger("uvicorn.error").info("Evaluación ORB %s: %s", ticker, conditions)
         result = calculate_asset(ticker, indicators)
+        logging.getLogger("uvicorn.error").info(
+            "Nota %s: macro_score=%s/65 news_score=%s/35 total_score=%s/100",
+            ticker, result.get("macro_score"), result.get("news_score"), result.get("score_total"),
+        )
         if result["state"] == "En Veto":
-            rejected[ticker] = "Veto activo."
+            rejected[ticker] = "Veto activo: " + ", ".join(result.get("vetoes", []))
             continue
         if (not item or _missing_score_fields(ticker, indicators)
                 or any(item.get(key) is None for key in ("last_price", "spread_pct", "ask"))):
@@ -160,19 +216,28 @@ def _orb_candidates(
         }
         spread_failures = [failure for failure in result.get("microstructure_failures", []) if failure in spread_labels]
         other_failures = [failure for failure in result.get("microstructure_failures", []) if failure not in spread_labels]
-        if (result.get("conflict") or other_failures
-                or result["score_total"] < CONFIG["execution"]["score_min_orb"]):
-            rejected[ticker] = "Puntuación o filtros no cumplen los criterios."
+        if result.get("conflict"):
+            rejected[ticker] = "Señales macro en conflicto."
+        elif other_failures:
+            rejected[ticker] = "Filtros no cumplidos: " + ", ".join(other_failures)
+        elif result["score_total"] < CONFIG["execution"]["score_min_orb"]:
+            rejected[ticker] = (f"Nota {result['score_total']} inferior al umbral "
+                                f"{CONFIG['execution']['score_min_orb']}.")
         elif conditions["trend_15m_bullish"] is None or conditions["price_above_vwap"] is None:
             waiting.append(ticker)
-        elif not conditions["trend_15m_bullish"] or not conditions["price_above_vwap"]:
-            rejected[ticker] = "La tendencia inicial o el VWAP no confirman la entrada."
+        elif not conditions["trend_15m_bullish"]:
+            rejected[ticker] = "Vela 09:30–09:45 no alcista."
+        elif not conditions["price_above_vwap"]:
+            rejected[ticker] = "El precio no está por encima del VWAP."
         elif not MARKET.item_eligible(item) or spread_failures:
             waiting.append(ticker)
         elif result["state"] != "Operable":
             rejected[ticker] = "El activo no cumple los criterios de entrada."
         else:
             candidates[ticker] = result
+    for ticker in tickers:
+        if ticker in rejected:
+            logging.getLogger("uvicorn.error").info("Entrada bloqueada %s: %s", ticker, rejected[ticker])
     return candidates, waiting
 
 
@@ -1247,6 +1312,10 @@ class ExecutionManager:
                                     self.state["mode_label"] = self._label("ORB")
                                     self.state["phase1"]["status"] = "NOT_REQUIRED"
                                 self.state["score_total"] = candidates[ticker]["score_total"]
+                                self.state["phase2"].update({
+                                    key: candidates[ticker].get(key)
+                                    for key in ("macro_score", "news_score", "total_score")
+                                })
                                 try:
                                     self._paper_phase2(self._now_et())
                                 except EntryDataUnavailableError as error:
@@ -1537,6 +1606,12 @@ class AutomaticManager:
             else:
                 results = _eligible_results(indicators, market)
             ticker = _recommend(results, indicators)
+            if not ticker:
+                for name, result in results.items():
+                    logging.getLogger("uvicorn.error").info(
+                        "Entrada bloqueada %s: %s", name,
+                        _entry_requirements(name, result, market["symbols"][name], False, now),
+                    )
             self.state["last_session"] = session
             self.state["last_evaluation_at"] = now.isoformat()
             if not ticker:
@@ -2065,7 +2140,7 @@ def _microstructure(asset: dict[str, Any], indicators: dict[str, Any]) -> tuple[
 
 def calculate_asset(ticker: str, indicators: dict[str, Any]) -> dict[str, Any]:
     asset = CONFIG["assets"][ticker]
-    totals = {"us": 0, "partners": 0, "context": 0}
+    totals = {"macro": 0}
     matched_rules: list[dict[str, Any]] = []
     for rule in CONFIG["experimental_score_rules"][ticker]:
         if _rule_matches(rule, indicators):
@@ -2077,7 +2152,12 @@ def calculate_asset(ticker: str, indicators: dict[str, Any]) -> dict[str, Any]:
         block: min(points, caps[block])
         for block, points in totals.items()
     }
-    score = sum(capped.values())
+    news_score = indicators.get(f"{ticker.lower()}_news_score")
+    if (not isinstance(news_score, int) or isinstance(news_score, bool)
+            or not 0 <= news_score <= NEWS_MAX_POINTS):
+        news_score = NEWS_NEUTRAL_POINTS
+    macro_score = capped["macro"]
+    score = macro_score + news_score
     vetoes = [rule["label"] for rule in asset.get("veto_rules", []) if _rule_matches(rule, indicators)]
     def condition_fields(condition: dict[str, Any], default: str) -> set[str]:
         if condition["op"] in {"all", "any"}:
@@ -2104,6 +2184,7 @@ def calculate_asset(ticker: str, indicators: dict[str, Any]) -> dict[str, Any]:
             "name": asset["name"],
             "priority": asset["priority"],
             "score_total": score,
+            "macro_score": macro_score, "news_score": news_score, "total_score": score,
             "scores": capped,
             "raw_scores": totals,
             "state": state,
@@ -2121,6 +2202,7 @@ def calculate_asset(ticker: str, indicators: dict[str, Any]) -> dict[str, Any]:
         "name": asset["name"],
         "priority": asset["priority"],
         "score_total": score,
+        "macro_score": macro_score, "news_score": news_score, "total_score": score,
         "scores": capped,
         "raw_scores": totals,
         "state": state,
@@ -2297,6 +2379,21 @@ def live_analysis() -> dict[str, Any]:
                 blocked_reason = "No hay activos con datos y condiciones operables."
         except (OSError, ValueError, RuntimeError) as error:
             blocked_reason = str(error)
+        news_veto: bool | None = None
+        try:
+            report = COLLECTOR.report_result()
+            flags = (payload.get("veto_breaking_news"), report.get("veto_breaking_news"))
+            if True in flags or AUTOMATIC.state.get("breaking_veto") is True:
+                news_veto = True
+            elif flags == (False, False):
+                news_veto = False
+        except (AttributeError, OSError, ValueError, RuntimeError):
+            pass
+        for ticker, result in results.items():
+            result["requirements"] = _entry_requirements(
+                ticker, result, market["symbols"][ticker], news_veto, now)
+            news = (payload.get("news_scores") or {}).get(ticker, {})
+            result["news_headlines"] = {key: news.get(key) for key in ("positive", "negative")}
         if blocked_reason:
             for result in results.values():
                 if result["state"] != "En Veto":

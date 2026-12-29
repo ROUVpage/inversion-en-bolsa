@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from alpaca.trading.enums import OrderClass, OrderType, TimeInForce
 
 from app.alpaca_client import AlpacaGateway
+from app.news_sentiment import news_scores
 from app.main import (
     CalculateRequest,
     CONFIG,
@@ -75,8 +76,10 @@ class DecisionEngineTests(unittest.TestCase):
                     "qld_above_vwap": False,
                     "us10y_micro_bps": 2,
                     "wti_change_pct": 0,
+                    "hy_spread_change_bps": 0,
+                    "us10y_fred_change_bps": 0,
                 }))
-        self.assertEqual(result["assets"]["QLD"]["score_total"], 65)
+        self.assertEqual(result["assets"]["QLD"]["score_total"], 82)
         self.assertEqual(result["assets"]["QLD"]["state"], "Operable")
         self.assertEqual(result["recommended"], "QLD")
 
@@ -106,7 +109,7 @@ class DecisionEngineTests(unittest.TestCase):
                     "uso_spread_pct": 0.03,
                 }))
         uso = result["assets"]["USO"]
-        self.assertEqual(uso["score_total"], 35)
+        self.assertEqual(uso["score_total"], 17)
         self.assertEqual(uso["microstructure_failures"], [])
 
     def test_kre_microstructure_veto_sets_minus_100(self):
@@ -117,6 +120,7 @@ class DecisionEngineTests(unittest.TestCase):
     def test_experimental_score_and_unknown_optional_vetoes(self):
         qld = calculate_asset("QLD", {
             "qld_change_pct": 0.16, "qld_above_vwap": True, "cpi_pce_actual_pp": 0.3,
+            "hy_spread_change_bps": 0, "us10y_fred_change_bps": 0, "qld_news_score": 35,
         })
         self.assertEqual(qld["score_total"], 100)
         self.assertEqual(qld["state"], "Operable")
@@ -125,7 +129,7 @@ class DecisionEngineTests(unittest.TestCase):
         qld = calculate_asset("QLD", {
             "qld_change_pct": 0.15, "qld_above_vwap": True, "cpi_pce_actual_pp": 0.31,
         })
-        self.assertEqual(qld["score_total"], 35)
+        self.assertEqual(qld["score_total"], 17)
         self.assertEqual(qld["state"], "Liquidez")
 
     def test_experimental_scores_for_all_assets_and_existing_veto(self):
@@ -135,14 +139,27 @@ class DecisionEngineTests(unittest.TestCase):
             "kre_change_pct": 0.21, "kre_above_vwap": True,
             "tlt_change_pct": 0.1, "tlt_above_vwap": True,
             "cpi_pce_actual_pp": 0.3, "hy_spread_change_bps": 0, "wti_fred_change_pct": 0.1,
+            "us10y_fred_change_bps": 0,
+            **{f"{ticker}_news_score": 35 for ticker in ("qld", "uso", "kre", "tlt")},
         }
-        for ticker in ("QLD", "USO", "KRE", "TLT"):
+        for ticker, macro in (("QLD", 65), ("USO", 65), ("KRE", 45), ("TLT", 45)):
             with self.subTest(ticker=ticker):
                 result = calculate_asset(ticker, indicators)
-                self.assertEqual(result["score_total"], 100)
+                self.assertEqual(
+                    (result["macro_score"], result["news_score"], result["total_score"]), (macro, 35, macro + 35))
                 self.assertEqual(result["state"], "Operable")
         indicators["nfp_actual_k"] = -1
         self.assertEqual(calculate_asset("QLD", indicators)["state"], "En Veto")
+
+    def test_news_tone_is_neutral_without_enough_headlines(self):
+        def scores(*headlines):
+            return news_scores([{"headline": text, "symbols": []} for text in headlines])
+
+        self.assertEqual(scores("Stocks rally", "Stocks surge")["QLD"]["score"], 17)
+        self.assertEqual(scores("Stocks rally", "Stocks surge", "Nasdaq jumps")["QLD"]["score"], 35)
+        self.assertEqual(scores("Stocks plunge", "Markets slump", "Nasdaq tumbles")["QLD"]["score"], 0)
+        rising_yields = scores("Treasury yields rise", "Treasury yields surge", "Treasury yields jump")
+        self.assertEqual(rising_yields["TLT"]["score"], 0)
 
     def test_position_size_uses_stop_risk_and_order_confirmation(self):
         request = PreviewRequest(ticker="QLD", account_capital_usd=10000, risk_pct=1, entry_price=100)
@@ -398,6 +415,8 @@ class DecisionEngineTests(unittest.TestCase):
             "qld_above_vwap": False,
             "us10y_micro_bps": 2,
             "wti_change_pct": 0,
+            "hy_spread_change_bps": 0,
+            "us10y_fred_change_bps": 1,
         }
         fixed_time = datetime(2026, 12, 22, 8, 0, tzinfo=ZoneInfo("America/New_York"))
         with TemporaryDirectory() as temporary, patch("app.main.STATE_ROOT", Path(temporary)), \
@@ -412,11 +431,11 @@ class DecisionEngineTests(unittest.TestCase):
                 ticker="QLD", score_total=99, capital_usd=30, eur_per_usd=0.92,
                 indicators=indicators, mode="paper", confirmed=True,
             ), market={"symbols": {
-                ticker: {"last_price": 100.0, "spread_pct": 0.01}
+                ticker: {"last_price": 100.0, "spread_pct": 0.01, "vwap": 99.5}
                 for ticker in ("QLD", "USO", "KRE", "TLT")
             }})
             self.assertTrue(result["started"])
-            self.assertEqual(result["active"]["score_total"], 65)
+            self.assertEqual(result["active"]["score_total"], 62)
             self.assertEqual(result["active"]["strategy"], "ORB")
 
 

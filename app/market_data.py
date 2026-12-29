@@ -182,16 +182,15 @@ class MarketData:
             if not math.isfinite(total_volume) or not math.isfinite(total_value):
                 raise ValueError("Volumen o VWAP fuera de rango.")
             result["score_vwap"] = total_value / total_volume
-            if not premarket:
-                through = max(_timestamp(bar.timestamp) for bar in session) + timedelta(minutes=1)
-                lag = int((completed - through).total_seconds() // 60)
-                if lag <= MAX_VWAP_LAG_MINUTES:
-                    result["vwap"] = result["score_vwap"]
-                    result["vwap_through_et"] = through.isoformat()
-                    result["vwap_lag_min"] = lag
-                else:
-                    errors["vwap"] = (f"VWAP regular no disponible: la última barra tiene {lag} minutos de retraso "
-                                      f"(máximo {MAX_VWAP_LAG_MINUTES}).")
+            through = max(_timestamp(bar.timestamp) for bar in session) + timedelta(minutes=1)
+            lag = int((completed - through).total_seconds() // 60)
+            if lag <= MAX_VWAP_LAG_MINUTES:
+                result["vwap"] = result["score_vwap"]
+                result["vwap_through_et"] = through.isoformat()
+                result["vwap_lag_min"] = lag
+            else:
+                errors["vwap"] = (f"VWAP no disponible: la última barra tiene {lag} minutos de retraso "
+                                  f"(máximo {MAX_VWAP_LAG_MINUTES}).")
         except Exception as error:
             errors["bars"] = f"No se pudieron calcular VWAP/ORB: {error}"
             logging.getLogger(__name__).warning("%s: %s", ticker, errors["bars"])

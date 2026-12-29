@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from dotenv import load_dotenv
+from app.news_sentiment import news_scores, published_date_et
 from app.state_directory import read_state
 
 load_dotenv()
@@ -85,7 +86,7 @@ def _fred_indicators(fred: dict[str, dict[str, Any]]) -> tuple[dict[str, float |
         "unemployment_change_pp": "UNRATE", "ahe_actual_pp": "CES0500000003",
         "retail_actual_pct": "RSAFS", "gdp_actual_pct": "GDPC1",
         "hy_spread_change_bps": "BAMLH0A0HYM2", "claims_actual_k": "ICSA",
-        "wti_fred_change_pct": "DCOILWTICO",
+        "wti_fred_change_pct": "DCOILWTICO", "us10y_fred_change_bps": "DGS10",
     }
 
     def adjacent(record: dict[str, Any], months: int) -> bool:
@@ -120,6 +121,10 @@ def _fred_indicators(fred: dict[str, dict[str, Any]]) -> tuple[dict[str, float |
         ),
         "claims_actual_k": fred["ICSA"]["latest"] / 1000 if fred["ICSA"]["latest"] is not None else None,
         "wti_fred_change_pct": percent(fred["DCOILWTICO"]),
+        "us10y_fred_change_bps": (
+            float(Decimal(str(fred["DGS10"]["delta"])) * 100)
+            if fred["DGS10"]["delta"] is not None else None
+        ),
     }
     results = {key: _number(value) for key, value in results.items()}
     return results, {key: fred[series]["date"] for key, series in sources.items()}
@@ -393,7 +398,22 @@ class MacroDailyReport:
                 raise ValueError("Fecha del veto de noticias sin zona horaria.")
             extreme = extreme or previous_time.astimezone(now_et.tzinfo).date() == now_et.date()
         veto_breaking_news = bool(extreme or rss_warnings)
+
+        # Titulares publicados hoy (ET), acumulados entre lecturas para no perder los que salen del feed.
+        today = now_et.date()
+        day_news = {
+            item["key"]: item for item in previous.get("day_news", [])
+            if previous.get("news_date_et") == today.isoformat()
+        }
+        for article in combined:
+            headline = str(article.get("headline", "")).strip()
+            if headline and published_date_et(article.get("created_at")) == today:
+                key = next(iter(self._news_keys([article])))
+                day_news[key] = {"key": key, "headline": headline, "symbols": article.get("symbols", [])}
+        scores = news_scores(list(day_news.values()))
         breaking_payload = {
+            "news_date_et": today.isoformat(),
+            "day_news": list(day_news.values()),
             "updated_at_et": now_et.isoformat(),
             "breaking_news": breaking,
             "veto_breaking_news": veto_breaking_news,
@@ -424,6 +444,8 @@ class MacroDailyReport:
             "updated_at_cet": now_et.astimezone(ZoneInfo("Europe/Madrid")).isoformat(),
             "source": "macro_daily_report" if previous_output is None else previous_output.get("source", "radar de noticias"),
             "indicators": indicators,
+            "news_date_et": today.isoformat(),
+            "news_scores": scores,
             "breaking_news": breaking,
             "veto_breaking_news": veto_breaking_news,
             "sources_ok": (macro_ok if macro_fresh else []) + [

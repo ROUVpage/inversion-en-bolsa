@@ -12,6 +12,7 @@
     "gdp_actual_pct": 0,
     "gdp_consensus_pct": 0,
     "hy_spread_change_bps": 0,
+    "us10y_fred_change_bps": 0,
     "claims_actual_k": 0,
     "claims_consensus_k": 0,
     "crude_inventory_actual_m": 0,

@@ -75,6 +75,12 @@ async function loadCharts() {
   $$('[data-chart]').forEach((host) => { host.innerHTML = chartHtml(host.dataset.chart); });
 }
 
+function requirementsHtml(req) {
+  const flag = (value) => value == null ? 'pendiente' : value ? 'sí' : 'no';
+  return `<div class="card-foot"><span>Requisitos (umbral ${req.threshold}): trend_15m_bullish ${flag(req.trend_15m_bullish)} · barras_15m ${req.barras_15m ?? '—'} · price &gt; vwap ${flag(req.price_above_vwap)} · veto_noticias ${flag(req.veto_noticias)} · spread_ok ${flag(req.spread_ok)}</span></div>
+      ${req.blocked_reasons.length ? `<div class="card-foot"><span>Bloqueo: ${req.blocked_reasons.join(' · ')}</span></div>` : ''}`;
+}
+
 function renderAssets(results = null, pending = false, quotes = {}, observationDates = {}, unavailable = {}, calculatedAt = null) {
   const assets = state.config.assets;
   const entries = Object.entries(assets);
@@ -110,7 +116,8 @@ function renderAssets(results = null, pending = false, quotes = {}, observationD
       <div class="asset-top"><div class="ticker-name"><strong>${ticker}</strong><small>${asset.name}</small></div><span class="priority">${asset.priority}.º</span></div>
       <div class="asset-top"><span class="state-tag ${stateClass}">${stateName}</span>${selected ? '<span class="soft-tag">SELECCIÓN</span>' : ''}</div>
       <div class="chart-box" data-chart="${ticker}">${chartHtml(ticker)}</div>
-      <div class="score-row"><div class="score-value">${scoreDisplay}<span> / 100</span></div><div class="score-caption">${result ? `${result.score_indicative ? 'Orientativa (precio medio bid/ask) · ' : ''}Impulso ${result.scores.us} · VWAP ${result.scores.partners} · FRED ${result.scores.context}` : 'sin evaluar'}</div></div>
+      <div class="score-row"><div class="score-value">${scoreDisplay}<span> / 100</span></div><div class="score-caption">${result ? `${result.score_indicative ? 'Orientativa (precio medio bid/ask) · ' : ''}macro_score ${result.macro_score ?? '—'}/65 · news_score ${result.news_score ?? '—'}/35 (${result.news_headlines?.positive ?? 0}+ / ${result.news_headlines?.negative ?? 0}−)` : 'sin evaluar'}</div></div>
+      ${result?.requirements ? requirementsHtml(result.requirements) : ''}
       <div class="score-track"><div class="score-fill ${fillClass}" style="width:${width}%"></div></div>
       <div class="card-foot"><span>${market ? `Bid ${marketValue(market.bid)} · Ask ${marketValue(market.ask)}` : (result?.conflict ? 'Conflicto → score 0' : vetoLabel ? 'Veto automático' : result?.microstructure_failures?.length ? 'Filtro pendiente' : 'Retorno guía')}</span><b>${vetoLabel || asset.expected_return}</b></div>
       ${market ? `<div class="card-foot"><span>Último ${marketValue(market.last_price)} · Spread ${marketValue(market.spread_pct, 4)}%</span></div><div class="card-foot"><span>VWAP puntuación ${marketValue(market.score_vwap)} · OR ${marketValue(market.OR_Low)}–${marketValue(market.OR_High)}${market.or_complete ? '' : ' (parcial)'}</span></div>` : ''}
