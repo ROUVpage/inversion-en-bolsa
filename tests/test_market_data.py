@@ -224,8 +224,8 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((item["OR_High"], item["OR_Low"]), (105, 95))
         self.assertIn("VWAP", item["errors"]["bars"])
 
-    async def test_missing_opening_bar_or_invalid_boundary_blocks_trend(self):
-        for incomplete in (bars()[:5] + bars()[6:], bars()):
+    async def test_missing_opening_segment_or_invalid_open_blocks_trend(self):
+        for incomplete in (bars()[2:], bars()):
             if len(incomplete) == len(bars()):
                 incomplete[0].open = None
             self.client.get_stock_bars.side_effect = lambda request: SimpleNamespace(
@@ -237,7 +237,45 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(item["open_0930"])
             self.assertIn("trend", item["errors"])
 
-    async def test_regular_vwap_requires_last_completed_minute(self):
+    async def test_trend_tolerates_empty_minutes_within_minimums(self):
+        def at_minutes(*minutes):
+            return [bar for bar in bars()
+                    if bar.timestamp.hour != 9 or bar.timestamp.minute >= 45 or bar.timestamp.minute in minutes]
+
+        cases = [
+            ((31, 33, 35, 36, 38, 39, 40, 42), "8/15", True),
+            ((30, 35, 40, 44), "4/15", None),
+            ((32, 35, 38, 40, 44), "5/15", None),
+            ((30, 33, 35, 38, 41), "5/15", None),
+        ]
+        for minutes, count, trend in cases:
+            with self.subTest(minutes=minutes):
+                self.client.get_stock_bars.side_effect = lambda request: SimpleNamespace(
+                    data={request.symbol_or_symbols: at_minutes(*minutes)}
+                )
+                await self.market.refresh(NOW, PREVIOUS_DAY)
+                item = self.market.snapshot(NOW)["symbols"]["QLD"]
+                self.assertEqual(item["barras_15m"], count)
+                self.assertEqual(item["trend_15m_bullish"], trend)
+                self.assertEqual("trend" in item["errors"], trend is None)
+
+    async def test_regular_vwap_tolerates_at_most_three_minutes_of_lag(self):
+        now = NOW.replace(hour=9, minute=48)
+        self.client.get_stock_snapshot.side_effect = lambda request: {
+            request.symbol_or_symbols: stock_snapshot(now)
+        }
+        for last_minute, lag in ((44, 3), (43, None)):
+            with self.subTest(last_minute=last_minute):
+                available = [bar for bar in bars() if bar.timestamp.hour == 9 and bar.timestamp.minute <= last_minute]
+                self.client.get_stock_bars.side_effect = lambda request: SimpleNamespace(
+                    data={request.symbol_or_symbols: available}
+                )
+                await self.market.refresh(now, PREVIOUS_DAY)
+                item = self.market.snapshot(now)["symbols"]["QLD"]
+                self.assertEqual(item["vwap_lag_min"], lag)
+                self.assertEqual(item["vwap"] is None, lag is None)
+
+    async def test_regular_vwap_requires_recent_bar(self):
         incomplete = [bar for bar in bars() if bar.timestamp.minute != 59]
         self.client.get_stock_bars.side_effect = lambda request: SimpleNamespace(
             data={request.symbol_or_symbols: incomplete}
@@ -248,14 +286,16 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(item["score_vwap"])
         self.assertIn("vwap", item["errors"])
 
-    async def test_regular_vwap_expires_at_next_minute_even_if_snapshot_is_fresh(self):
+    async def test_cached_regular_vwap_expires_past_maximum_lag(self):
         now = NOW.replace(second=50)
         self.client.get_stock_snapshot.side_effect = lambda request: {
             request.symbol_or_symbols: stock_snapshot(now)
         }
         await self.market.refresh(now, PREVIOUS_DAY)
         self.assertIsNotNone(self.market.snapshot(now)["symbols"]["QLD"]["vwap"])
-        item = self.market.snapshot(now + timedelta(seconds=11))["symbols"]["QLD"]
+        self.market.state["symbols"]["QLD"]["vwap_through_et"] = (
+            now.replace(second=0) - timedelta(minutes=4)).isoformat()
+        item = self.market.snapshot(now)["symbols"]["QLD"]
         self.assertIsNone(item["vwap"])
         self.assertIsNone(item["price_above_vwap"])
         self.assertIn("vwap", item["errors"])

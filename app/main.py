@@ -130,6 +130,8 @@ def _orb_conditions(item: dict[str, Any]) -> dict[str, Any]:
         "open_0930": opening, "close_0945": closing, "price": price, "vwap": vwap,
         "trend_15m_bullish": closing > opening if opening is not None and closing is not None else None,
         "price_above_vwap": price > vwap if price is not None and vwap is not None else None,
+        "barras_15m": item.get("barras_15m"), "motivo_vela": (item.get("errors") or {}).get("trend"),
+        "vwap_lag_min": item.get("vwap_lag_min"),
     }
 
 

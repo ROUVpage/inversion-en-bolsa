@@ -46,7 +46,7 @@ test('scores remain independent and disappear when their market data expires', (
     recommended: 'QLD',
     orb_rejected: { TLT: 'ORB no confirma' },
     unavailable: { USO: ['uso_above_vwap'] },
-    quotes: { QLD: { open_0930: 98, close_0945: 99, trend_15m_bullish: true, vwap: 99, price_above_vwap: false }, TLT: { bid: 99.99, ask: 100, spread_pct: 0.01, last_price: null } },
+    quotes: { QLD: { open_0930: 98, close_0945: 99, trend_15m_bullish: true, vwap: 99, vwap_lag_min: 2, barras_15m: '11/15', price_above_vwap: false }, TLT: { bid: 99.99, ask: 100, spread_pct: 0.01, last_price: null } },
     score_expires_at_et: {
       QLD: new Date(serverTime + 10_000).toISOString(),
       TLT: new Date(serverTime + 20_000).toISOString(),
@@ -62,7 +62,8 @@ test('scores remain independent and disappear when their market data expires', (
   assert.match(elements['#asset-grid'].innerHTML, /No operable: Última operación no disponible o caducada/);
   assert.match(elements['#asset-grid'].innerHTML, /Descartado en la ventana ORB/);
   assert.match(elements['#asset-grid'].innerHTML, /Apertura 09:30 98 · Cierre 09:45 99 · Vela alcista sí/);
-  assert.match(elements['#asset-grid'].innerHTML, /VWAP regular \(última barra completa\) 99 · Precio &gt; VWAP no/);
+  assert.match(elements['#asset-grid'].innerHTML, /VWAP regular \(retraso 2 min\) 99 · Precio &gt; VWAP no/);
+  assert.match(elements['#asset-grid'].innerHTML, /barras_15m: 11\/15/);
   assert.match(elements['#asset-grid'].innerHTML, /Vela alcista pendiente/);
   state.charts = { ok: true, mode: 'live', start_et: '2026-12-24T09:30:00-05:00', end_et: '2026-12-24T09:50:00-05:00', symbols: { QLD: [
     { t: '2026-12-24T09:30:00-05:00', open: 100, close: 101, vwap: 100.5 },

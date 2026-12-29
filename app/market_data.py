@@ -13,6 +13,9 @@ from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
 MAX_DATA_AGE_SECONDS = 30
+# El feed IEX deja minutos sin barra: se toleran con estos límites.
+MIN_OPENING_BARS = 5
+MAX_VWAP_LAG_MINUTES = 3
 
 
 def _positive(value: Any) -> float | None:
@@ -43,6 +46,7 @@ def _empty_symbol() -> dict[str, Any]:
         "last_price": None, "bid": None, "ask": None, "spread_pct": None,
         "vwap": None, "vwap_through_et": None, "score_vwap": None, "OR_High": None, "OR_Low": None, "or_complete": False,
         "open_0930": None, "close_0945": None, "trend_15m_bullish": None, "price_above_vwap": None,
+        "barras_15m": None, "vwap_lag_min": None,
         "previous_close": None, "trade_at": None, "quote_at": None, "errors": {},
     }
 
@@ -53,6 +57,7 @@ class MarketData:
         self.symbols = symbols
         self.max_spread_pct = max_spread_pct
         self.lock = threading.Lock()
+        self.logged_blocks: set[tuple[str, date, str]] = set()
         self.state: dict[str, Any] = {
             "active": False, "updated_at_et": None,
             "symbols": {symbol: _empty_symbol() for symbol in symbols},
@@ -129,17 +134,31 @@ class MarketData:
                 opening_end = start + timedelta(minutes=15)
                 opening = [bar for bar in session if _timestamp(bar.timestamp) < opening_end]
                 by_minute = {_timestamp(bar.timestamp): bar for bar in opening}
-                expected = {start + timedelta(minutes=minute) for minute in range(15)}
-                if now >= opening_end and len(opening) == 15 and set(by_minute) == expected:
-                    first = _positive(getattr(by_minute[start], "open", None))
-                    last = _positive(getattr(by_minute[opening_end - timedelta(minutes=1)], "close", None))
-                    if first is not None and last is not None:
-                        result.update({"open_0930": first, "close_0945": last,
-                                       "trend_15m_bullish": last > first})
+                result["barras_15m"] = f"{len(by_minute)}/15"
+                if now >= opening_end:
+                    head = sorted(time_ for time_ in by_minute if time_ < start + timedelta(minutes=2))
+                    tail = sorted(time_ for time_ in by_minute if time_ >= opening_end - timedelta(minutes=3))
+                    reason = None
+                    if len(by_minute) < MIN_OPENING_BARS:
+                        reason = f"Solo {len(by_minute)}/15 barras entre 09:30 y 09:45 ET (mínimo {MIN_OPENING_BARS})."
+                    elif not head:
+                        reason = "Sin barras en el tramo inicial 09:30–09:32 ET."
+                    elif not tail:
+                        reason = "Sin barras en el tramo final 09:42–09:45 ET."
                     else:
-                        errors["trend"] = "Apertura o cierre de la vela de 15 minutos no disponible."
-                elif now >= opening_end:
-                    errors["trend"] = "Faltan barras completas de 09:30 a 09:45 ET."
+                        first = _positive(getattr(by_minute[head[0]], "open", None))
+                        last = _positive(getattr(by_minute[tail[-1]], "close", None))
+                        if first is None or last is None:
+                            reason = "Apertura o cierre de la vela de 15 minutos no disponible."
+                        else:
+                            result.update({"open_0930": first, "close_0945": last,
+                                           "trend_15m_bullish": last > first})
+                    if reason:
+                        errors["trend"] = reason
+                        key = (ticker, now.date(), reason)
+                        if key not in self.logged_blocks:
+                            self.logged_blocks.add(key)
+                            logging.getLogger("uvicorn.error").warning("%s: entrada ORB bloqueada. %s", ticker, reason)
                 highs = [_positive(getattr(bar, "high", None)) for bar in opening]
                 lows = [_positive(getattr(bar, "low", None)) for bar in opening]
                 if opening and all(value is not None for value in highs + lows):
@@ -164,11 +183,15 @@ class MarketData:
                 raise ValueError("Volumen o VWAP fuera de rango.")
             result["score_vwap"] = total_value / total_volume
             if not premarket:
-                if max(_timestamp(bar.timestamp) for bar in session) == completed - timedelta(minutes=1):
+                through = max(_timestamp(bar.timestamp) for bar in session) + timedelta(minutes=1)
+                lag = int((completed - through).total_seconds() // 60)
+                if lag <= MAX_VWAP_LAG_MINUTES:
                     result["vwap"] = result["score_vwap"]
-                    result["vwap_through_et"] = completed.isoformat()
+                    result["vwap_through_et"] = through.isoformat()
+                    result["vwap_lag_min"] = lag
                 else:
-                    errors["vwap"] = "VWAP regular no disponible: falta la última barra completa."
+                    errors["vwap"] = (f"VWAP regular no disponible: la última barra tiene {lag} minutos de retraso "
+                                      f"(máximo {MAX_VWAP_LAG_MINUTES}).")
         except Exception as error:
             errors["bars"] = f"No se pudieron calcular VWAP/ORB: {error}"
             logging.getLogger(__name__).warning("%s: %s", ticker, errors["bars"])
@@ -225,17 +248,23 @@ class MarketData:
             if stale:
                 item.update({"vwap": None, "vwap_through_et": None, "score_vwap": None, "OR_High": None, "OR_Low": None,
                              "or_complete": False, "previous_close": None, "open_0930": None,
-                             "close_0945": None, "trend_15m_bullish": None})
+                             "close_0945": None, "trend_15m_bullish": None, "barras_15m": None,
+                             "vwap_lag_min": None})
                 item["errors"]["bars"] = "Snapshot ausente o caducado."
             elif item["vwap"] is not None:
                 try:
                     through = _timestamp(datetime.fromisoformat(item["vwap_through_et"]))
                 except (TypeError, ValueError):
                     through = None
-                if through != now.replace(second=0, microsecond=0):
+                lag = (None if through is None
+                       else (now.replace(second=0, microsecond=0) - through).total_seconds() / 60)
+                if lag is None or not 0 <= lag <= MAX_VWAP_LAG_MINUTES:
                     item["vwap"] = None
                     item["vwap_through_et"] = None
-                    item["errors"]["vwap"] = "VWAP regular caducado: falta la última barra completa."
+                    item["vwap_lag_min"] = None
+                    item["errors"]["vwap"] = "VWAP regular caducado."
+                else:
+                    item["vwap_lag_min"] = int(lag)
             price, vwap = item["last_price"], item["vwap"]
             item["price_above_vwap"] = price > vwap if price is not None and vwap is not None else None
         return state
