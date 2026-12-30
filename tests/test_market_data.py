@@ -138,6 +138,11 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(item["spread_pct"])
             self.assertIsNone(item["vwap"])
             self.assertIsNone(item["OR_High"])
+        displayed = self.market.snapshot(NOW + timedelta(seconds=31), display=True)["symbols"]["QLD"]
+        self.assertEqual(displayed["last_price"], 100.25)
+        self.assertEqual(displayed["price_age_seconds"], 33)
+        self.assertFalse(displayed["entry_price_fresh"])
+        self.assertFalse(self.market.item_eligible(displayed))
 
     async def test_stale_quote_is_rejected_even_after_a_new_refresh(self):
         def stale(request):
@@ -152,6 +157,32 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(item["spread_pct"])
         self.assertFalse(self.market.eligible("QLD", NOW))
 
+    async def test_price_age_limits_are_separate_for_entry_and_display(self):
+        from app.main import _orb_candidates
+
+        await self.market.refresh(NOW, PREVIOUS_DAY)
+        indicators = {"cpi_pce_actual_pp": 0.2, "hy_spread_change_bps": 0,
+                      "us10y_fred_change_bps": 0}
+        for seconds, entry_ok, display_ok in ((90, True, True), (91, False, True),
+                                               (180, False, True), (181, False, False)):
+            with self.subTest(seconds=seconds):
+                item = self.market.state["symbols"]["QLD"]
+                item["last_price"] = 103
+                item["trade_at"] = (NOW - timedelta(seconds=seconds)).isoformat()
+                market = self.market.snapshot(NOW)
+                entry = market["symbols"]["QLD"]
+                display = self.market.snapshot(NOW, display=True)["symbols"]["QLD"]
+                self.assertEqual(entry["last_price"] is not None, entry_ok)
+                self.assertEqual(display["last_price"] is not None, display_ok)
+                self.assertEqual(display["price_age_seconds"], seconds)
+                self.assertEqual(self.market.item_eligible(entry), entry_ok)
+                self.assertEqual(self.market.item_eligible(display), entry_ok)
+                with patch("app.main.MARKET", self.market), self.assertLogs("uvicorn.error") as logs:
+                    candidates, waiting = _orb_candidates(indicators, market, {}, ["QLD"])
+                self.assertEqual("QLD" in candidates, entry_ok)
+                self.assertEqual("QLD" in waiting, not entry_ok)
+                self.assertIn(f"'price_age_seconds': {float(seconds)}", "\n".join(logs.output))
+
     async def test_trade_diagnostics_distinguish_missing_invalid_and_stale(self):
         def snapshots(request):
             ticker = request.symbol_or_symbols
@@ -161,7 +192,7 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
             elif ticker == "USO":
                 result.latest_trade.timestamp = NOW.replace(tzinfo=None)
             elif ticker == "KRE":
-                result.latest_trade.timestamp = NOW - timedelta(seconds=90)
+                result.latest_trade.timestamp = NOW - timedelta(seconds=181)
             return {ticker: result}
 
         self.client.get_stock_snapshot.side_effect = snapshots
@@ -170,7 +201,7 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sin precio", symbols["QLD"]["errors"]["trade"])
         self.assertIn("sin fecha", symbols["USO"]["errors"]["trade"])
         self.assertIn("caducada", symbols["KRE"]["errors"]["trade"])
-        self.assertIn("máximo 30", symbols["KRE"]["errors"]["trade"])
+        self.assertIn("máximo 180", symbols["KRE"]["errors"]["trade"])
         self.assertIsNone(symbols["KRE"]["last_price"])
         self.assertIsNotNone(symbols["TLT"]["last_price"])
 
@@ -362,7 +393,7 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         def snapshots(request):
             item = stock_snapshot()
             if request.symbol_or_symbols == "USO":
-                item.latest_trade.timestamp = NOW - timedelta(seconds=90)
+                item.latest_trade.timestamp = NOW - timedelta(seconds=91)
             return {request.symbol_or_symbols: item}
 
         self.client.get_stock_snapshot.side_effect = snapshots
@@ -388,7 +419,10 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(result["assets"]), set(SYMBOLS))
         self.assertTrue(result["assets"]["USO"]["score_indicative"])
         self.assertAlmostEqual(result["assets"]["USO"]["score_price"], 99.995)
-        self.assertIsNone(result["quotes"]["USO"]["last_price"])
+        self.assertEqual(result["quotes"]["USO"]["last_price"], 100.25)
+        self.assertEqual(result["quotes"]["USO"]["price_age_seconds"], 91)
+        self.assertFalse(result["quotes"]["USO"]["entry_price_fresh"])
+        self.assertIsNone(result["quotes"]["USO"]["price_above_vwap"])
         self.assertEqual(datetime.fromisoformat(result["score_expires_at_et"]["USO"]), NOW + timedelta(seconds=29))
         self.assertNotEqual(result["recommended"], "USO")
         self.assertNotEqual(result["assets"]["USO"]["state"], "Operable")

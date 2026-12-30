@@ -120,7 +120,7 @@ function renderAssets(results = null, pending = false, quotes = {}, observationD
       ${result?.requirements ? requirementsHtml(result.requirements) : ''}
       <div class="score-track"><div class="score-fill ${fillClass}" style="width:${width}%"></div></div>
       <div class="card-foot"><span>${market ? `Bid ${marketValue(market.bid)} · Ask ${marketValue(market.ask)}` : (result?.conflict ? 'Conflicto → score 0' : vetoLabel ? 'Veto automático' : result?.microstructure_failures?.length ? 'Filtro pendiente' : 'Retorno guía')}</span><b>${vetoLabel || asset.expected_return}</b></div>
-      ${market ? `<div class="card-foot"><span>Último ${marketValue(market.last_price)} · Spread ${marketValue(market.spread_pct, 4)}%</span></div><div class="card-foot"><span>VWAP puntuación ${marketValue(market.score_vwap)} · OR ${marketValue(market.OR_Low)}–${marketValue(market.OR_High)}${market.or_complete ? '' : ' (parcial)'}</span></div>` : ''}
+      ${market ? `<div class="card-foot"><span>Último ${marketValue(market.last_price)} · Antigüedad al actualizar ${market.last_price != null && Number.isFinite(market.price_age_seconds) ? `${Math.max(0, Math.floor(market.price_age_seconds))} s` : '—'}${market.last_price != null && market.entry_price_fresh === false ? ' · No válido para entrada' : ''} · Spread ${marketValue(market.spread_pct, 4)}%</span></div><div class="card-foot"><span>VWAP puntuación ${marketValue(market.score_vwap)} · OR ${marketValue(market.OR_Low)}–${marketValue(market.OR_High)}${market.or_complete ? '' : ' (parcial)'}</span></div>` : ''}
       ${market ? `<div class="card-foot"><span>barras_15m: ${market.barras_15m ?? '—'} · Apertura 09:30 ${marketValue(market.open_0930)} · Cierre 09:45 ${marketValue(market.close_0945)} · Vela alcista ${market.trend_15m_bullish == null ? 'pendiente' : market.trend_15m_bullish ? 'sí' : 'no'}${market.errors?.trend ? ` · ${market.errors.trend}` : ''}</span></div><div class="card-foot"><span>VWAP regular (retraso ${market.vwap_lag_min == null ? '—' : `${market.vwap_lag_min} min`}) ${marketValue(market.vwap)} · Precio &gt; VWAP ${market.price_above_vwap == null ? 'pendiente' : market.price_above_vwap ? 'sí' : 'no'}</span></div>` : ''}
       ${result?.score_indicative ? `<div class="card-foot"><span>Precio medio orientativo: ${marketValue(result.score_price, 4)} (no es última operación)</span></div>` : ''}
       ${fredPeriod ? `<div class="card-foot"><span>FRED: periodo observado ${fredPeriod}</span></div>` : ''}
@@ -227,6 +227,9 @@ function scheduleScoreExpiry(result, requestStarted) {
   const serverTime = Date.parse(result.updated_at);
   const deadlines = Object.fromEntries(Object.entries(result.score_expires_at_et || {})
     .map(([ticker, expiresAt]) => [ticker, requestStarted + Date.parse(expiresAt) - serverTime]));
+  const priceDeadlines = Object.fromEntries(Object.entries(result.quotes || {})
+    .filter(([, quote]) => quote.last_price != null && Number.isFinite(Date.parse(quote.trade_at)))
+    .map(([ticker, quote]) => [ticker, requestStarted + Date.parse(quote.trade_at) + 180_000 - serverTime]));
 
   function expire() {
     if (state.latest !== result) return;
@@ -234,7 +237,14 @@ function scheduleScoreExpiry(result, requestStarted) {
     for (const [ticker, deadline] of Object.entries(deadlines)) {
       if (!Number.isFinite(deadline) || deadline <= now) {
         delete result.assets[ticker];
-        if (result.quotes) delete result.quotes[ticker];
+        if (result.quotes?.[ticker]) {
+          const quote = result.quotes[ticker];
+          quote.entry_price_fresh = false;
+          for (const field of ['bid', 'ask', 'spread_pct', 'vwap', 'score_vwap', 'OR_High', 'OR_Low',
+            'open_0930', 'close_0945', 'trend_15m_bullish', 'price_above_vwap', 'barras_15m', 'vwap_lag_min']) {
+            quote[field] = null;
+          }
+        }
         result.unavailable[ticker] = ['datos de mercado caducados'];
         delete deadlines[ticker];
         result.recommended = null;
@@ -247,8 +257,14 @@ function scheduleScoreExpiry(result, requestStarted) {
         $('#live-analysis-indicator').classList.add('error');
       }
     }
+    for (const [ticker, deadline] of Object.entries(priceDeadlines)) {
+      if (!Number.isFinite(deadline) || deadline <= now) {
+        result.quotes[ticker].last_price = null;
+        delete priceDeadlines[ticker];
+      }
+    }
     renderLiveResult(result);
-    const remaining = Object.values(deadlines);
+    const remaining = [...Object.values(deadlines), ...Object.values(priceDeadlines)];
     if (remaining.length) liveScoreTimer = setTimeout(expire, Math.max(0, Math.min(...remaining) - performance.now()));
   }
   expire();

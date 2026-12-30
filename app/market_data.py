@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
 MAX_DATA_AGE_SECONDS = 30
+MAX_ENTRY_PRICE_AGE_SECONDS = 90
+MAX_DISPLAY_PRICE_AGE_SECONDS = 180
 # El feed IEX deja minutos sin barra: se toleran con estos límites.
 MIN_OPENING_BARS = 5
 MAX_VWAP_LAG_MINUTES = 3
@@ -34,11 +36,11 @@ def _timestamp(value: Any) -> datetime | None:
     return None
 
 
-def _fresh(timestamp: datetime | None, now: datetime) -> bool:
+def _fresh(timestamp: datetime | None, now: datetime, max_age: int = MAX_DATA_AGE_SECONDS) -> bool:
     if timestamp is None:
         return False
     age = (now - timestamp).total_seconds()
-    return -5 <= age <= MAX_DATA_AGE_SECONDS
+    return -5 <= age <= max_age
 
 
 def _empty_symbol() -> dict[str, Any]:
@@ -47,7 +49,8 @@ def _empty_symbol() -> dict[str, Any]:
         "vwap": None, "vwap_through_et": None, "score_vwap": None, "OR_High": None, "OR_Low": None, "or_complete": False,
         "open_0930": None, "close_0945": None, "trend_15m_bullish": None, "price_above_vwap": None,
         "barras_15m": None, "vwap_lag_min": None,
-        "previous_close": None, "trade_at": None, "quote_at": None, "errors": {},
+        "previous_close": None, "trade_at": None, "price_age_seconds": None,
+        "entry_price_fresh": False, "quote_at": None, "errors": {},
     }
 
 
@@ -78,9 +81,10 @@ class MarketData:
             trade = getattr(snapshot, "latest_trade", None)
             trade_time = _timestamp(getattr(trade, "timestamp", None))
             price = _positive(getattr(trade, "price", None))
-            if price is not None and _fresh(trade_time, checked_at):
-                result["last_price"] = price
+            if trade_time is not None:
                 result["trade_at"] = trade_time.isoformat()
+            if price is not None and _fresh(trade_time, checked_at, MAX_DISPLAY_PRICE_AGE_SECONDS):
+                result["last_price"] = price
             elif price is None:
                 errors["trade"] = "Última operación sin precio válido o no disponible."
             elif trade_time is None:
@@ -89,7 +93,7 @@ class MarketData:
                 age = (checked_at - trade_time).total_seconds()
                 errors["trade"] = (
                     f"Última operación caducada o con fecha futura: edad {age:.1f} segundos "
-                    f"(máximo {MAX_DATA_AGE_SECONDS}; tolerancia futura 5 segundos)."
+                    f"(máximo {MAX_DISPLAY_PRICE_AGE_SECONDS}; tolerancia futura 5 segundos)."
                 )
 
             quote = getattr(snapshot, "latest_quote", None)
@@ -219,7 +223,7 @@ class MarketData:
             self.state["active"] = False
             self.state["error"] = reason
 
-    def snapshot(self, now: datetime | None = None) -> dict[str, Any]:
+    def snapshot(self, now: datetime | None = None, *, display: bool = False) -> dict[str, Any]:
         now = (now or datetime.now(ET)).astimezone(ET)
         with self.lock:
             state = copy.deepcopy(self.state)
@@ -240,10 +244,15 @@ class MarketData:
                     timestamp = datetime.fromisoformat(item[stamp]) if item[stamp] else None
                 except (TypeError, ValueError):
                     timestamp = None
-                if stale or not _fresh(_timestamp(timestamp), now):
+                timestamp = _timestamp(timestamp)
+                max_age = (MAX_DISPLAY_PRICE_AGE_SECONDS if display else MAX_ENTRY_PRICE_AGE_SECONDS) if field == "trade" else MAX_DATA_AGE_SECONDS
+                if field == "trade":
+                    item["price_age_seconds"] = (now - timestamp).total_seconds() if timestamp else None
+                    item["entry_price_fresh"] = not stale and _fresh(timestamp, now, MAX_ENTRY_PRICE_AGE_SECONDS)
+                if (stale and (field != "trade" or not display)) or not _fresh(timestamp, now, max_age):
                     for key in fields:
                         item[key] = None
-                    item["errors"].setdefault(field, "Dato ausente o caducado.")
+                    item["errors"].setdefault(field, f"Dato ausente o caducado (máximo {max_age} s).")
             if stale:
                 item.update({"vwap": None, "vwap_through_et": None, "score_vwap": None, "OR_High": None, "OR_Low": None,
                              "or_complete": False, "previous_close": None, "open_0930": None,
@@ -265,11 +274,13 @@ class MarketData:
                 else:
                     item["vwap_lag_min"] = int(lag)
             price, vwap = item["last_price"], item["vwap"]
-            item["price_above_vwap"] = price > vwap if price is not None and vwap is not None else None
+            item["price_above_vwap"] = (price > vwap if item["entry_price_fresh"]
+                                        and price is not None and vwap is not None else None)
         return state
 
     def item_eligible(self, item: dict[str, Any] | None) -> bool:
         return bool(item and item["last_price"] is not None and item["spread_pct"] is not None
+                    and item.get("entry_price_fresh", True)
                     and item["spread_pct"] <= self.max_spread_pct)
 
     def eligible(self, ticker: str, now: datetime | None = None) -> bool:

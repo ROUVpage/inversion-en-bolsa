@@ -628,12 +628,6 @@
       ],
       "microstructure": [
         {
-          "field": "qld_change_pct",
-          "op": "gt",
-          "value": 0.15,
-          "label": "QLD/QQQ > +0.15% vs. cierre previo"
-        },
-        {
           "field": "us10y_micro_bps",
           "op": "lte",
           "value": 2,
@@ -956,12 +950,6 @@
         }
       ],
       "microstructure": [
-        {
-          "field": "kre_change_pct",
-          "op": "gt",
-          "value": 0.2,
-          "label": "KRE > +0.20% vs. cierre previo"
-        },
         {
           "field": "us10y_change_bps",
           "op": "between",

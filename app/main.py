@@ -29,7 +29,7 @@ from app.auth import AuthenticationMiddleware
 from app.auto_scheduler import AutoScheduler, radar_delay
 from app.charts import ChartData
 from app.macro_daily_report import FRED_INDICATOR_FIELDS, LIVE_INDICATOR_FIELDS, MacroDailyReport
-from app.market_data import MAX_DATA_AGE_SECONDS, MarketData
+from app.market_data import MAX_DATA_AGE_SECONDS, MAX_ENTRY_PRICE_AGE_SECONDS, MarketData
 from app.news_sentiment import NEWS_MAX_POINTS, NEWS_NEUTRAL_POINTS
 from app.state_directory import CRITICAL_STATE_FILES, read_state, state_directory, validate_state_directory
 
@@ -180,11 +180,20 @@ def _orb_conditions(item: dict[str, Any]) -> dict[str, Any]:
     price, vwap = item.get("last_price"), item.get("vwap")
     return {
         "open_0930": opening, "close_0945": closing, "price": price, "vwap": vwap,
+        "price_vs_vwap_pct": (price / vwap - 1) * 100 if price is not None and vwap is not None and vwap > 0 else None,
+        "price_timestamp": item.get("trade_at"),
+        "price_age_seconds": item.get("price_age_seconds"),
         "trend_15m_bullish": closing > opening if opening is not None and closing is not None else None,
         "price_above_vwap": price > vwap if price is not None and vwap is not None else None,
         "barras_15m": item.get("barras_15m"), "motivo_vela": (item.get("errors") or {}).get("trend"),
         "vwap_lag_min": item.get("vwap_lag_min"),
     }
+
+
+def _log_market_block(market: dict[str, Any], reason: str) -> None:
+    for ticker, item in market.get("symbols", {}).items():
+        logging.getLogger("uvicorn.error").info("Entrada bloqueada %s: %s motivo=%s",
+                                               ticker, _orb_conditions(item), reason)
 
 
 def _orb_candidates(
@@ -197,47 +206,52 @@ def _orb_candidates(
             continue
         item = market["symbols"].get(ticker)
         conditions = _orb_conditions(item or {})
-        logging.getLogger("uvicorn.error").info("Evaluación ORB %s: %s", ticker, conditions)
         result = calculate_asset(ticker, indicators)
-        logging.getLogger("uvicorn.error").info(
-            "Nota %s: macro_score=%s/65 news_score=%s/35 total_score=%s/100",
-            ticker, result.get("macro_score"), result.get("news_score"), result.get("score_total"),
-        )
+        reason = None
         if result["state"] == "En Veto":
             rejected[ticker] = "Veto activo: " + ", ".join(result.get("vetoes", []))
-            continue
-        if (not item or _missing_score_fields(ticker, indicators)
+            reason = rejected[ticker]
+        elif (not item or _missing_score_fields(ticker, indicators)
                 or any(item.get(key) is None for key in ("last_price", "spread_pct", "ask"))):
             waiting.append(ticker)
-            continue
-        spread_labels = {
-            rule["label"] for rule in CONFIG["assets"][ticker].get("microstructure", [])
-            if rule["field"] == f"{ticker.lower()}_spread_pct" and rule.get("kind") != "veto"
-        }
-        spread_failures = [failure for failure in result.get("microstructure_failures", []) if failure in spread_labels]
-        other_failures = [failure for failure in result.get("microstructure_failures", []) if failure not in spread_labels]
-        if result.get("conflict"):
-            rejected[ticker] = "Señales macro en conflicto."
-        elif other_failures:
-            rejected[ticker] = "Filtros no cumplidos: " + ", ".join(other_failures)
-        elif result["score_total"] < CONFIG["execution"]["score_min_orb"]:
-            rejected[ticker] = (f"Nota {result['score_total']} inferior al umbral "
-                                f"{CONFIG['execution']['score_min_orb']}.")
-        elif conditions["trend_15m_bullish"] is None or conditions["price_above_vwap"] is None:
-            waiting.append(ticker)
-        elif not conditions["trend_15m_bullish"]:
-            rejected[ticker] = "Vela 09:30–09:45 no alcista."
-        elif not conditions["price_above_vwap"]:
-            rejected[ticker] = "El precio no está por encima del VWAP."
-        elif not MARKET.item_eligible(item) or spread_failures:
-            waiting.append(ticker)
-        elif result["state"] != "Operable":
-            rejected[ticker] = "El activo no cumple los criterios de entrada."
+            missing = _missing_score_fields(ticker, indicators)
+            missing_market = [key for key in ("last_price", "spread_pct", "ask") if (item or {}).get(key) is None]
+            reason = f"Datos pendientes: indicadores={missing}, mercado={missing_market}, errores={(item or {}).get('errors', {})}"
         else:
-            candidates[ticker] = result
-    for ticker in tickers:
-        if ticker in rejected:
-            logging.getLogger("uvicorn.error").info("Entrada bloqueada %s: %s", ticker, rejected[ticker])
+            spread_labels = {
+                rule["label"] for rule in CONFIG["assets"][ticker].get("microstructure", [])
+                if rule["field"] == f"{ticker.lower()}_spread_pct" and rule.get("kind") != "veto"
+            }
+            spread_failures = [failure for failure in result.get("microstructure_failures", []) if failure in spread_labels]
+            other_failures = [failure for failure in result.get("microstructure_failures", []) if failure not in spread_labels]
+            if result.get("conflict"):
+                reason = "Señales macro en conflicto."
+            elif other_failures:
+                reason = "Filtros no cumplidos: " + ", ".join(other_failures)
+            elif conditions["trend_15m_bullish"] is None or conditions["price_above_vwap"] is None:
+                waiting.append(ticker)
+                reason = conditions["motivo_vela"] or "Precio, VWAP o vela no disponible."
+            elif not conditions["trend_15m_bullish"]:
+                reason = "Vela 09:30–09:45 no alcista."
+            elif not conditions["price_above_vwap"]:
+                reason = "El precio no está por encima del VWAP."
+            elif not MARKET.item_eligible(item) or spread_failures:
+                waiting.append(ticker)
+                reason = "Precio o spread no verificable o fuera de límite."
+            elif result["score_total"] < CONFIG["execution"]["score_min_orb"]:
+                reason = (f"score_insuficiente: macro={result.get('macro_score')} + news={result.get('news_score')} "
+                          f"= {result['score_total']} < {CONFIG['execution']['score_min_orb']}")
+            elif result["state"] != "Operable":
+                reason = "El activo no cumple los criterios de entrada."
+            else:
+                candidates[ticker] = result
+                reason = "Candidato admitido; pendiente de selección y validación final."
+            if ticker not in candidates and ticker not in waiting:
+                rejected[ticker] = reason
+        logging.getLogger("uvicorn.error").info(
+            "Evaluación ORB %s: %s macro=%s news=%s total=%s motivo=%s",
+            ticker, conditions, result.get("macro_score"), result.get("news_score"), result.get("score_total"), reason,
+        )
     return candidates, waiting
 
 
@@ -1032,19 +1046,27 @@ class ExecutionManager:
             self.state["last_error"] = "Precio o spread premarket no verificable."
             self.state["phase1"]["status"] = "PENDING"
             self.state["stage"] = "PREMARKET"
+            logging.getLogger("uvicorn.error").info("Entrada premarket %s: %s motivo=%s",
+                                                   self.state["ticker"], _orb_conditions(quote), self.state["last_error"])
             return
         spread_pct = quote["spread_pct"]
         self.state["phase1"]["spread_pct"] = round(spread_pct, 5)
         if spread_pct > CONFIG["execution"]["max_spread_pct"]:
             self.state["phase1"]["status"] = "SKIPPED_SPREAD"
             self.state["stage"] = "WAIT_ORB"
+            logging.getLogger("uvicorn.error").info("Entrada premarket %s: %s motivo=spread fuera de límite",
+                                                   self.state["ticker"], _orb_conditions(quote))
             return
         if not self._submit_buy(CONFIG["execution"]["premarket_allocation"], ask, "PHASE1", True):
             self.state["phase1"]["status"] = "INSUFFICIENT_CAPITAL"
             self.state["stage"] = "WAIT_ORB"
+            logging.getLogger("uvicorn.error").info("Entrada premarket %s: %s motivo=%s",
+                                                   self.state["ticker"], _orb_conditions(quote), self.state.get("last_error"))
             return
         self.state["phase1"]["status"] = "ORDER_SENT"
         self.state["stage"] = "PREMARKET"
+        logging.getLogger("uvicorn.error").info("Entrada premarket %s: %s motivo=orden enviada",
+                                               self.state["ticker"], _orb_conditions(quote))
 
     def _cancel_pending_entry(self) -> None:
         for order in self.state["entry_orders"]:
@@ -1063,18 +1085,23 @@ class ExecutionManager:
             wide = market["spread_pct"] is not None and market["spread_pct"] > CONFIG["execution"]["max_spread_pct"]
             self.state["phase2"].update({"status": "WAITING_SPREAD" if wide else "WAITING_DATA", "allocation_pct": 0})
             self.state["last_error"] = "Spread fuera de límite." if wide else "Precio o spread ORB no verificable."
+            logging.getLogger("uvicorn.error").info("Confirmación ORB %s: %s motivo=%s",
+                                                   self.state["ticker"], _orb_conditions(market), self.state["last_error"])
             return
         conditions = _orb_conditions(market)
         self.state["phase2"].update(conditions)
-        logging.getLogger("uvicorn.error").info("Confirmación ORB %s: %s", self.state["ticker"], conditions)
         if conditions["trend_15m_bullish"] is None or conditions["price_above_vwap"] is None:
             self.state["phase2"].update({"status": "NO_ORB_DATA", "allocation_pct": 0})
+            logging.getLogger("uvicorn.error").info("Confirmación ORB %s: %s motivo=vela o VWAP no disponible",
+                                                   self.state["ticker"], conditions)
             return
         confirmed = conditions["trend_15m_bullish"] and conditions["price_above_vwap"]
         if not confirmed:
             self.state["phase2"].update({"status": "NO_CONFIRMATION", "allocation_pct": 0})
             self.state["phase2_processed"] = True
             self.state["stage"] = "POSITION_OPEN" if self.state["position_qty"] else "COMPLETED"
+            logging.getLogger("uvicorn.error").info("Confirmación ORB %s: %s motivo=tendencia o VWAP no confirma",
+                                                   self.state["ticker"], conditions)
             return
         phase1_filled = any(order.get("phase") == "PHASE1" and order.get("seen_qty", 0) > 0 for order in self.state["entry_orders"])
         allocation = CONFIG["execution"]["orb_allocation"] if self.state["strategy"] == "STAR" and phase1_filled else 1.0
@@ -1116,6 +1143,8 @@ class ExecutionManager:
         )
         phase2_status = "ORDER_SENT" if submitted else "INSUFFICIENT_CAPITAL"
         self.state["phase2"].update({"status": phase2_status, "allocation_pct": round(allocation * 100) if submitted else 0})
+        logging.getLogger("uvicorn.error").info("Confirmación ORB %s: %s motivo=%s",
+                                               self.state["ticker"], conditions, phase2_status)
         self.state["phase2_processed"] = True
         self.state["stage"] = "POSITION_OPEN" if submitted or current_position else "COMPLETED"
 
@@ -1539,14 +1568,17 @@ class AutomaticManager:
             self.state["last_status"] = "SIMULACIÓN"
             self.state["last_error"] = "AUTO_TRADE_ENABLED=false: órdenes automáticas desactivadas."
             try:
-                payload = _with_live_indicators(self._read_local_payload(now), MARKET.snapshot(now))
+                market = MARKET.snapshot(now)
+                payload = _with_live_indicators(self._read_local_payload(now), market)
                 indicators = _derive_indicators(self._validate_indicators(payload))
                 self.state["last_scores"] = {
                     ticker: calculate_asset(ticker, indicators)["score_total"]
                     for ticker in CONFIG["assets"]
                 }
                 self.state["last_evaluation_at"] = now.isoformat()
-                logging.getLogger(__name__).info("Evaluación automática simulada: %s", self.state["last_scores"])
+                for ticker, score in self.state["last_scores"].items():
+                    logging.getLogger("uvicorn.error").info("Evaluación simulada %s: %s total=%s motivo=%s",
+                        ticker, _orb_conditions(market["symbols"][ticker]), score, self.state["last_error"])
             except (OSError, ValueError, RuntimeError) as error:
                 self.state["last_scores"] = None
                 self.state["last_error"] += f" Evaluación no disponible: {error}"
@@ -1580,10 +1612,12 @@ class AutomaticManager:
                 self.state["last_status"] = "No bursátil"
                 self._save()
                 return
+            market: dict[str, Any] = {}
             try:
                 market = MARKET.snapshot(now)
                 indicators = _derive_indicators(self._entry_indicators(now, market))
             except EntryVetoError as error:
+                _log_market_block(market, str(error))
                 if now.time() >= EXECUTION._parse_et(CONFIG["execution"]["orb_confirm_time_et"]):
                     self.state["last_entry_session"] = session
                 self.state["last_status"] = "LIQUIDEZ"
@@ -1591,6 +1625,7 @@ class AutomaticManager:
                 self._save()
                 return
             except (OSError, ValueError, json.JSONDecodeError, RuntimeError) as error:
+                _log_market_block(market, str(error))
                 self.state["last_status"] = "LIQUIDEZ"
                 self.state["last_error"] = str(error)
                 self._save()
@@ -1605,11 +1640,18 @@ class AutomaticManager:
                 results, waiting = _orb_candidates(indicators, market, rejected, list(CONFIG["assets"]))
             else:
                 results = _eligible_results(indicators, market)
+                for name, result in results.items():
+                    logging.getLogger("uvicorn.error").info(
+                        "Evaluación premarket %s: %s requisitos=%s",
+                        name, _orb_conditions(market["symbols"][name]),
+                        _entry_requirements(name, result, market["symbols"][name], False, now),
+                    )
             ticker = _recommend(results, indicators)
             if not ticker:
                 for name, result in results.items():
                     logging.getLogger("uvicorn.error").info(
-                        "Entrada bloqueada %s: %s", name,
+                        "Entrada bloqueada %s: %s requisitos=%s", name,
+                        _orb_conditions(market["symbols"][name]),
                         _entry_requirements(name, result, market["symbols"][name], False, now),
                     )
             self.state["last_session"] = session
@@ -2307,11 +2349,12 @@ def news_report() -> dict[str, Any]:
 def live_analysis() -> dict[str, Any]:
     now = EXECUTION._now_et()
     market = MARKET.snapshot(now)
+    display_market = MARKET.snapshot(now, display=True)
     response = {
         "source": "auto_indicators.json + Alpaca",
         "updated_at": now.astimezone(ZoneInfo("Europe/Madrid")).isoformat(),
-        "market": market,
-        "quotes": market["symbols"],
+        "market": display_market,
+        "quotes": display_market["symbols"],
     }
     try:
         payload = AUTOMATIC._read_local_payload(now)
@@ -2338,7 +2381,10 @@ def live_analysis() -> dict[str, Any]:
                 ]
                 if any(value.tzinfo is None for value in timestamps):
                     raise ValueError("Fecha sin zona horaria.")
-                expires = min(timestamps) + timedelta(seconds=MAX_DATA_AGE_SECONDS)
+                expires = min(
+                    timestamps[0] + timedelta(seconds=MAX_DATA_AGE_SECONDS),
+                    timestamps[1] + timedelta(seconds=MAX_DATA_AGE_SECONDS if indicative else MAX_ENTRY_PRICE_AGE_SECONDS),
+                )
                 if expires <= now:
                     raise ValueError("Datos de mercado caducados.")
             except (TypeError, ValueError, AttributeError):

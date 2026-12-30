@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from alpaca.trading.enums import OrderClass, OrderType, TimeInForce
 
 from app.alpaca_client import AlpacaGateway
-from app.news_sentiment import news_scores
+from app.news_sentiment import news_scores, polarity
 from app.main import (
     CalculateRequest,
     CONFIG,
@@ -160,6 +160,30 @@ class DecisionEngineTests(unittest.TestCase):
         self.assertEqual(scores("Stocks plunge", "Markets slump", "Nasdaq tumbles")["QLD"]["score"], 0)
         rising_yields = scores("Treasury yields rise", "Treasury yields surge", "Treasury yields jump")
         self.assertEqual(rising_yields["TLT"]["score"], 0)
+
+    def test_news_negation_and_duplicate_headlines(self):
+        self.assertEqual(polarity("QLD", "Stocks face no recession"), 1)
+        self.assertEqual(polarity("QLD", "Stocks do not rally"), -1)
+        self.assertEqual(polarity("QLD", "Stocks no longer face recession"), 1)
+        self.assertEqual(polarity("QLD", "Mercado sin caída"), 1)
+        self.assertEqual(polarity("TLT", "Treasury yields do not rise"), 1)
+        items = [{"headline": title, "symbols": ["QLD"]} for title in (
+            "Stocks rally after strong earnings",
+            "Stocks rally after strong earnings!",
+            "Stocks rally after strong earning",
+            "Stocks slump",
+        )]
+        score = news_scores(items)["QLD"]
+        self.assertEqual((score["positive"], score["negative"], score["score"]), (1, 1, 17))
+        different = news_scores([{"headline": title, "symbols": ["QLD"]} for title in (
+            "Stocks rally after earnings", "Stocks do not rally after earnings", "Stocks plunge",
+        )])["QLD"]
+        self.assertEqual((different["positive"], different["negative"]), (1, 2))
+        opposite = news_scores([{"headline": title, "symbols": ["QLD"]} for title in (
+            "Markets rally after company releases its quarterly trading update",
+            "Markets slump after company releases its quarterly trading update",
+        )])["QLD"]
+        self.assertEqual((opposite["positive"], opposite["negative"]), (1, 1))
 
     def test_position_size_uses_stop_risk_and_order_confirmation(self):
         request = PreviewRequest(ticker="QLD", account_capital_usd=10000, risk_pct=1, entry_price=100)

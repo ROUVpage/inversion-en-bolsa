@@ -36,6 +36,33 @@ def orb_indicators():
 
 
 class AutoSafetyTests(unittest.TestCase):
+    def test_removed_price_change_filters_allow_qld_and_kre(self):
+        indicators = {**orb_indicators(), "qld_change_pct": -1, "kre_change_pct": -1,
+                      "us10y_fred_change_bps": 1}
+        market = orb_market()
+        market["symbols"]["KRE"] = dict(market["symbols"]["QLD"])
+        candidates, waiting = _orb_candidates(indicators, market, {}, ["QLD", "KRE"])
+        self.assertEqual(set(candidates), {"QLD", "KRE"})
+        self.assertEqual(waiting, [])
+
+    def test_low_score_log_contains_price_evidence_and_only_score_reason(self):
+        indicators = {**orb_indicators(), "hy_spread_change_bps": 1, "qld_news_score": 10}
+        market = orb_market()
+        market["symbols"]["QLD"].update({
+            "trade_at": "2026-12-23T09:46:30-05:00", "price_age_seconds": 35.5,
+        })
+        rejected = {}
+        with self.assertLogs("uvicorn.error", level="INFO") as logs:
+            candidates, waiting = _orb_candidates(indicators, market, rejected, ["QLD"])
+        self.assertEqual(candidates, {})
+        self.assertEqual(waiting, [])
+        self.assertIn("score_insuficiente: macro=45 + news=10 = 55 < 60", rejected["QLD"])
+        line = "\n".join(logs.output)
+        for expected in ("'price': 100.0", "'vwap': 99.5", f"'price_vs_vwap_pct': {(100.0 / 99.5 - 1) * 100}",
+                         "'price_timestamp': '2026-12-23T09:46:30-05:00'",
+                         "'price_age_seconds': 35.5", "score_insuficiente"):
+            self.assertIn(expected, line)
+
     def test_entry_needs_both_score_and_mandatory_requirements(self):
         high = {**orb_indicators(), "qld_news_score": 35}
         low = {**orb_indicators(), "hy_spread_change_bps": 1, "qld_news_score": 10}
@@ -895,6 +922,7 @@ class AutoSafetyTests(unittest.TestCase):
             gateway.status.return_value = {"configured": True, "paper": True}
             gateway.is_trading_day.return_value = True
             market.eligible.return_value = True
+            market.snapshot.return_value = orb_market()
             with patch.object(manager, "_entry_indicators", return_value={}), \
                  patch("app.main._recommend", return_value="QLD"):
                 manager._tick(force=True)
