@@ -42,10 +42,12 @@
           <div class="automatic-actions">
             <button id="automatic-switch" class="button button-quiet" type="button" disabled>Comprobando modo…</button>
             <button id="macro-study-now" class="button button-quiet" type="button">Ejecutar estudio macro ahora</button>
+            <button id="health-cache-refresh" class="button button-quiet" type="button">Actualizar PER Salud</button>
           </div>
           <small id="automatic-source">Fuente: auto_indicators.json</small>
           <p class="automatic-help">El servidor supervisa los indicadores y el planificador en las ventanas configuradas.</p>
           <div class="autopilot-status"><span id="autopilot-state">ESPERANDO 07:45 ET</span><small id="autopilot-next">Próxima tarea</small><small id="autopilot-times">ET / CET</small><small id="daily-study-status">Estudio diario: pendiente</small><small id="manual-study-status">Estudio manual: sin ejecutar</small><small id="autopilot-mode">Órdenes automáticas: comprobando</small></div>
+          <p id="health-cache-status" class="automatic-help">PER Salud: comprobando. La Fase 1 está incompleta.</p>
           <div class="collector-status" aria-live="polite">
             <strong id="collector-state" class="paused">RECOLECTOR: PAUSADO</strong>
             <span id="collector-read">Última lectura de auto_indicators.json: --</span>
@@ -81,9 +83,10 @@
           <button class="button button-primary" data-goto="calculator">Evaluar señales <span aria-hidden="true">↗</span></button>
         </section>
 
-        <div class="section-line live-analysis-heading"><h2>Gráficas del mercado</h2><div class="live-analysis-status"><span id="live-analysis-indicator" class="live-analysis-dot" title="Análisis continuo: iniciando"></span><span id="live-analysis-status">Análisis continuo: iniciando</span><small id="live-analysis-updated"></small></div></div>
+        <div class="section-line live-analysis-heading"><h2>Gráficas del mercado</h2><div class="live-analysis-status"><span id="live-analysis-indicator" class="live-analysis-dot" title="Análisis continuo: iniciando"></span><span id="live-analysis-status">Análisis continuo: iniciando</span><small id="live-analysis-updated"></small><button type="button" class="button button-quiet" id="chart-view-toggle" aria-pressed="false">Ver 5 empresas Salud</button></div></div>
         <p class="chart-legend"><span class="legend-price">Precio</span><span class="legend-vwap">VWAP</span><span class="legend-open">Apertura 09:30</span><span class="legend-marker">09:45 ET</span> · barras de 1 minuto (IEX)</p>
         <section class="asset-grid" id="asset-grid" aria-live="polite"></section>
+        <section class="asset-grid" id="health-chart-grid" aria-live="polite" hidden></section>
         <p id="market-data-status" class="execution-note"></p>
         <section class="below-grid">
           <div class="panel micro-panel"><div class="panel-heading"><div><p class="eyebrow">FILTROS DE APERTURA</p><h3>Microestructura</h3></div><span class="soft-tag">09:30:05 ET</span></div><div id="micro-summary" class="micro-summary"><p>Calcula los datos para comprobar los filtros de cada ETF.</p></div></div>
@@ -133,6 +136,9 @@
         <div class="page-heading"><div><p class="eyebrow">PAPER TRADING · HISTORIAL LOCAL</p><h1>Registro de operaciones</h1><p class="subhead">Cierres Paper conciliados desde fills y cierres de simulación registrados manualmente.</p></div><span class="soft-tag">trades_log.json</span></div>
         <div class="tracker-metrics"><div class="tracker-metric"><span>CIERRES PAPER</span><b id="tracker-count">0</b></div><div class="tracker-metric"><span>WIN RATE REAL · PAPER</span><b id="tracker-win-rate">0%</b></div><div class="tracker-metric"><span>NETO PAPER · USD</span><b id="tracker-net-usd">$0.00</b></div><div class="tracker-metric"><span>NETO PAPER · EUR</span><b id="tracker-net-eur">--</b></div></div>
         <div class="table-wrap"><table class="risk-table tracker-table"><thead><tr><th>Fecha ET</th><th>Ticker</th><th>Score</th><th>Modo</th><th>Ejecución</th><th>Resultado %</th><th>P&amp;L USD</th><th>P&amp;L EUR</th></tr></thead><tbody id="tracker-table-body"></tbody></table></div>
+        <div class="section-line"><h2>Auditoría Fase 3 · Salud</h2><span>Datos no disponibles: —</span></div>
+        <p id="audit-status" class="execution-note">Consultando auditoría…</p>
+        <div class="table-wrap"><table class="risk-table"><thead><tr><th>Fecha ET</th><th>Hora ET / Madrid</th><th>Ticker</th><th>Fase 1</th><th>Fase 2</th><th>Total</th><th>Veto</th><th>Motivo veto</th><th>Motivo bloqueo</th><th>Acción</th><th>Entrada</th><th>VWAP</th><th>Stop</th><th>TP x2</th><th>Resultado</th></tr></thead><tbody id="audit-table-body"></tbody></table></div>
       </section>
 
       <section class="view" id="view-connection">

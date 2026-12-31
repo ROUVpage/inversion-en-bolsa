@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from httpx import ASGITransport, AsyncClient
 
 from app.auto_scheduler import AutoScheduler, radar_delay
-from app.main import DailyAutopilot, app
+from app.main import AutomaticManager, DailyAutopilot, _health_assessment, app
 from app.state_directory import read_state, state_directory, validate_state_directory
 from app.state_directory import state_directory
 
@@ -28,6 +28,148 @@ def et(day, hour, minute, second=0):
 
 
 class RadarIntervalTests(unittest.TestCase):
+    def test_phase3_audit_preserves_unknowns_and_is_idempotent(self):
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.EXECUTION") as execution:
+            autopilot = DailyAutopilot()
+            automatic.state = {
+                "health_evaluated_at": et(23, 9, 47).isoformat(),
+                "health_evaluations": {
+                    "LLY": {"eligible": None, "score_total": None, "veto": None,
+                            "missing": ["bars_15m_valid", "price_above_vwap", "spread_ok", "veto"]},
+                    "ABBV": {"eligible": False, "score_total": 0, "veto": True, "reason": "FDA"},
+                },
+            }
+            execution.state = {}
+            autopilot.write_phase3_audit(et(23, 16, 5))
+            path = Path(directory) / "data" / "audit_log.json"
+            original = path.read_bytes()
+            records = json.loads(original)
+            self.assertEqual(len(records), 5)
+            self.assertEqual(records[0]["accion"], "NO_EVALUADO")
+            self.assertIsNone(records[0]["score_total"])
+            self.assertIsNone(records[0]["precio_entrada"])
+            self.assertIsNone(records[0]["resultado_final"])
+            self.assertEqual(records[0]["motivo_bloqueo"],
+                             "Datos no verificables: bars_15m_valid, price_above_vwap, spread_ok, veto")
+            self.assertEqual(records[1]["motivo_veto"], "FDA")
+            autopilot.write_phase3_audit(et(23, 16, 6))
+            self.assertEqual(path.read_bytes(), original)
+            autopilot.write_phase3_audit(et(24, 16, 5))
+            result = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(result), 10)
+            self.assertIsNone(result[5]["veto"])
+            self.assertEqual(result[5]["accion"], "NO_EVALUADO")
+            self.assertEqual(result[5]["motivo_bloqueo"], "Sin evaluación verificable de la sesión.")
+
+    def test_phase3_audit_records_evaluation_error_only_for_the_current_session(self):
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.EXECUTION") as execution:
+            autopilot = DailyAutopilot()
+            automatic.state = {
+                "health_attempted_at": et(23, 9, 47).isoformat(),
+                "health_priority": {"status": "blocked", "reason": "Caché de Salud corrupta"},
+            }
+            execution.state = {}
+            autopilot.write_phase3_audit(et(23, 16, 5))
+            autopilot.write_phase3_audit(et(24, 16, 5))
+            path = Path(directory) / "data" / "audit_log.json"
+            records = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(records[0]["motivo_bloqueo"], "Caché de Salud corrupta")
+            self.assertEqual(records[5]["motivo_bloqueo"], "Sin evaluación verificable de la sesión.")
+
+    def test_phase3_audit_reports_actual_missing_health_predicates(self):
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.EXECUTION") as execution:
+            evaluations, selection = _health_assessment(et(23, 9, 47))
+            self.assertEqual(selection["status"], "blocked")
+            automatic.state = {"health_evaluated_at": et(23, 9, 47).isoformat(),
+                               "health_evaluations": evaluations}
+            execution.state = {}
+            DailyAutopilot().write_phase3_audit(et(23, 16, 5))
+            path = Path(directory) / "data" / "audit_log.json"
+            records = json.loads(path.read_text(encoding="utf-8"))
+            for record in records:
+                self.assertEqual(record["accion"], "NO_EVALUADO")
+                for field in ("bars_15m_valid", "price_above_vwap", "spread_ok", "rvol_at_least_one", "veto"):
+                    self.assertIn(field, record["motivo_bloqueo"])
+                self.assertEqual(record["missing_fields"], evaluations[record["ticker"]]["missing_fields"])
+                self.assertIn("veto_sources.sec_8k", record["missing_fields"])
+
+    def test_failed_automatic_assessment_is_recorded_in_audit(self):
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)), \
+             patch.dict(os.environ, {"AUTO_TRADE_ENABLED": "false"}), \
+             patch("app.main.EXECUTION") as execution, patch("app.main.MARKET") as market, \
+             patch("app.main._health_assessment", side_effect=ValueError("caché inválida")):
+            execution._now_et.return_value = et(23, 9, 47)
+            execution.state = {}
+            market.snapshot.side_effect = ValueError("mercado no disponible")
+            automatic = AutomaticManager()
+            automatic._tick()
+            self.assertEqual(automatic.state["health_attempted_at"], et(23, 9, 47).isoformat())
+            with patch("app.main.AUTOMATIC", automatic):
+                DailyAutopilot().write_phase3_audit(et(23, 16, 5))
+            path = Path(directory) / "data" / "audit_log.json"
+            records = json.loads(path.read_text(encoding="utf-8"))
+            self.assertTrue(all(record["motivo_bloqueo"] == "caché inválida" for record in records))
+
+    def test_phase3_audit_reports_persisted_execution_and_refuses_corrupt_log(self):
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.EXECUTION") as execution:
+            autopilot = DailyAutopilot()
+            automatic.state = {"health_evaluated_at": et(23, 9, 47).isoformat(), "health_evaluations": {
+                "LLY": {"eligible": True, "score_total": 85, "fase1_score": 30, "fase2_score": 55, "veto": False}
+            }}
+            execution.state = {
+                "mode": "paper", "session_date_et": "2026-12-23", "ticker": "LLY",
+                "entry_fills": [{"qty": 0.1, "price": 100}], "average_entry_price": 100,
+                "phase2": {"vwap": 99}, "stop_order": {"stop_price": 99.1},
+                "take_profit_x2": 200, "result": {"result_usd": 3},
+            }
+            autopilot.write_phase3_audit(et(23, 16, 5))
+            path = Path(directory) / "data" / "audit_log.json"
+            first = json.loads(path.read_text(encoding="utf-8"))[0]
+            self.assertEqual(first["accion"], "COMPRA_CONFIRMADA")
+            self.assertEqual((first["precio_entrada"], first["vwap"], first["stop_loss"], first["take_profit_x2"]),
+                             (100, 99, 99.1, 200))
+            self.assertEqual(first["resultado_final"], {"result_usd": 3})
+            path.write_text("{", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                autopilot.write_phase3_audit(et(24, 16, 5))
+            self.assertEqual(path.read_text(encoding="utf-8"), "{")
+
+    def test_phase3_audit_updates_late_reconciled_result_without_duplicate(self):
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)), \
+             patch("app.main.AUTOMATIC") as automatic, patch("app.main.EXECUTION") as execution:
+            autopilot = DailyAutopilot()
+            automatic.state = {"health_evaluated_at": et(23, 9, 47).isoformat(), "health_evaluations": {
+                "LLY": {"eligible": True, "score_total": 85, "veto": False},
+            }}
+            execution.state = {
+                "mode": "paper", "session_date_et": "2026-12-23", "ticker": "LLY",
+                "entry_orders": [{"id": "entry"}], "entry_fills": [], "result": None,
+            }
+            autopilot.write_phase3_audit(et(23, 16, 5))
+            self.assertFalse(autopilot.phase3_audit_needs_update(et(23, 16, 6)))
+            execution.state.update({
+                "result": {"result_usd": 3.0}, "entry_fills": [{"qty": 0.1, "price": 100}],
+                "average_entry_price": 100, "phase2": {"vwap": 99},
+                "stop_order": {"stop_price": 99.1}, "take_profit_x2": 200,
+            })
+            self.assertTrue(autopilot.phase3_audit_needs_update(et(23, 16, 6)))
+            autopilot.write_phase3_audit(et(23, 16, 6))
+            path = Path(directory) / "data" / "audit_log.json"
+            original = path.read_bytes()
+            records = json.loads(original)
+            self.assertEqual(len(records), 5)
+            self.assertEqual(records[0]["resultado_final"], {"result_usd": 3.0})
+            self.assertEqual(records[0]["accion"], "COMPRA_CONFIRMADA")
+            self.assertEqual((records[0]["precio_entrada"], records[0]["vwap"], records[0]["stop_loss"],
+                              records[0]["take_profit_x2"]), (100, 99, 99.1, 200))
+            self.assertFalse(autopilot.phase3_audit_needs_update(et(23, 16, 7)))
+            autopilot.write_phase3_audit(et(23, 16, 7))
+            self.assertEqual(path.read_bytes(), original)
+
     def test_dynamic_intervals_and_boundaries(self):
         self.assertEqual(radar_delay(et(23, 8, 29, 10), et(23, 8, 29)), 20)
         self.assertEqual(radar_delay(et(23, 8, 34, 50), et(23, 8, 34, 30)), 10)
@@ -140,6 +282,49 @@ class RadarIntervalTests(unittest.TestCase):
 
 
 class DailySchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_phase3_api_requires_login_and_reports_corrupt_log(self):
+        auth = {"WEB_AUTH_USERNAME": "test", "WEB_AUTH_PASSWORD": "test-password",
+                "WEB_SESSION_SECRET": "a" * 32, "WEB_COOKIE_SECURE": "false"}
+        with TemporaryDirectory() as directory, patch.dict(os.environ, auth), \
+             patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.SCHEDULER.phase3_error", None):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                self.assertEqual((await client.get("/api/health-audit")).status_code, 401)
+                await client.post("/login", data={"username": "test", "password": "test-password"},
+                                  headers={"Origin": "http://test"})
+                response = await client.get("/api/health-audit")
+                self.assertEqual(response.json(), {"records": [], "error": None})
+                path = Path(directory) / "data" / "audit_log.json"
+                path.parent.mkdir()
+                path.write_text("{", encoding="utf-8")
+                self.assertEqual((await client.get("/api/health-audit")).status_code, 503)
+
+    async def test_phase3_runs_only_after_close_and_retries_failure(self):
+        gateway, autopilot = MagicMock(), MagicMock()
+        gateway.market_close_et.return_value = et(23, 16, 0)
+        scheduler = AutoScheduler(Path("."), gateway, autopilot, SimpleNamespace(cycle_lock=asyncio.Lock()))
+        with patch.object(scheduler, "_now_et", return_value=et(23, 16, 5)):
+            await scheduler.schedule_phase3(et(23, 16, 4))
+            await scheduler.schedule_phase3(et(26, 16, 5))
+            autopilot.write_phase3_audit.assert_not_called()
+            autopilot.write_phase3_audit.side_effect = [OSError("disco"), None]
+            await scheduler.schedule_phase3(et(23, 16, 5))
+            self.assertIn("disco", scheduler.phase3_error)
+            await scheduler.schedule_phase3(et(23, 16, 6))
+            await scheduler.schedule_phase3(et(23, 16, 7))
+            self.assertIsNone(scheduler.phase3_error)
+            self.assertEqual(autopilot.write_phase3_audit.call_count, 2)
+
+    async def test_phase3_scheduler_revisits_late_final_result(self):
+        gateway, autopilot = MagicMock(), MagicMock()
+        gateway.market_close_et.return_value = et(23, 16, 0)
+        scheduler = AutoScheduler(Path("."), gateway, autopilot, SimpleNamespace(cycle_lock=asyncio.Lock()))
+        autopilot.phase3_audit_needs_update.side_effect = [False, True, False]
+        with patch.object(scheduler, "_now_et", return_value=et(23, 16, 8)):
+            for minute in (5, 6, 7, 8):
+                await scheduler.schedule_phase3(et(23, 16, minute))
+        self.assertEqual(autopilot.write_phase3_audit.call_count, 2)
+        self.assertEqual(autopilot.phase3_audit_needs_update.call_count, 3)
+
     async def test_manual_endpoint_accepts_request_and_reports_conflict(self):
         auth = {"WEB_AUTH_USERNAME": "test", "WEB_AUTH_PASSWORD": "test-password",
                 "WEB_SESSION_SECRET": "a" * 32, "WEB_COOKIE_SECURE": "false"}

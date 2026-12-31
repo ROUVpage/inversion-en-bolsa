@@ -4,6 +4,116 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
+test('health audit displays unavailable values and renders text safely', async () => {
+  const elements = {};
+  const element = () => ({
+    textContent: '', children: [],
+    appendChild(child) { this.children.push(child); },
+    replaceChildren() { this.children = []; },
+  });
+  const context = {
+    Intl, Date, Math, Number, Object, String, Map, JSON,
+    document: {
+      querySelector: (selector) => elements[selector] ||= element(),
+      createElement: element,
+    },
+    fetch: async () => ({ ok: true, json: async () => ({
+      records: [{ fecha: '2026-12-23', timestamp: '2026-12-23T16:05:00-05:00', ticker: 'LLY',
+        score_total: null, veto: null, accion: 'NO_EVALUADO', motivo_veto: '<img>',
+        motivo_bloqueo: 'Datos no verificables: spread_ok' }],
+      error: null,
+    }) }),
+  };
+  vm.createContext(context);
+  const source = fs.readFileSync(path.join(__dirname, '..', 'app', 'static', 'app.js'), 'utf8')
+    .replace(/\ninit\(\);\s*$/, '\n') + '\nthis.testApi = {loadHealthAudit};';
+  vm.runInContext(source, context);
+  await context.testApi.loadHealthAudit();
+  const cells = elements['#audit-table-body'].children[0].children;
+  assert.equal(cells[2].textContent, 'LLY');
+  assert.equal(cells[5].textContent, '—');
+  assert.equal(cells[7].textContent, '<img>');
+  assert.equal(cells[8].textContent, 'Datos no verificables: spread_ok');
+  assert.equal(elements['#audit-status'].textContent, '1 registros');
+});
+
+test('health valuation cache shows errors and indicates incomplete strategy', async () => {
+  const elements = {};
+  const context = {
+    Intl, Date, Math, Number, Object, String, Map, JSON,
+    document: { querySelector: (selector) => elements[selector] ||= { textContent: '', disabled: false } },
+    fetch: async () => ({ ok: true, json: async () => ({
+      running: true, notice: 'Solo PER histórico; la Fase 1 no está integrada.',
+      cache: { companies: { LLY: { status: 'error', error: 'SEC no disponible' } } },
+      error: 'PER no disponible: LLY',
+    }) }),
+  };
+  vm.createContext(context);
+  const source = fs.readFileSync(path.join(__dirname, '..', 'app', 'static', 'app.js'), 'utf8')
+    .replace(/\ninit\(\);\s*$/, '\n') + '\nthis.testApi = {loadHealthCacheStatus};';
+  vm.runInContext(source, context);
+  await context.testApi.loadHealthCacheStatus();
+  assert.equal(elements['#health-cache-refresh'].disabled, true);
+  assert.match(elements['#health-cache-status'].textContent, /Fase 1 no está integrada/);
+  assert.match(elements['#health-cache-status'].textContent, /LLY: error SEC no disponible/);
+  assert.match(elements['#health-cache-status'].textContent, /ABBV: pendiente/);
+});
+
+test('chart view switches, persists and ignores responses for the previous view', async () => {
+    const elements = {};
+    const values = {};
+    const pending = [];
+    const context = {
+      Intl, Date, Math, Number, Object, String, Map, JSON,
+      localStorage: {
+        getItem: (key) => values[key] || null,
+        setItem: (key, value) => { values[key] = value; },
+      },
+      document: {
+        querySelector: (selector) => elements[selector] ||= {
+          hidden: false, textContent: '', innerHTML: '',
+          setAttribute(name, value) { this[name] = value; },
+          querySelectorAll: () => [],
+        },
+        querySelectorAll: () => [],
+      },
+      fetch: (url) => new Promise((resolve) => pending.push({ url, resolve })),
+    };
+    vm.createContext(context);
+    const file = path.join(__dirname, '..', 'app', 'static', 'app.js');
+    const source = fs.readFileSync(file, 'utf8').replace(/\ninit\(\);\s*$/, '\n')
+      + '\nthis.testApi = {state, setChartView, restoreChartView, loadCharts};';
+    vm.runInContext(source, context);
+    const { state, setChartView, restoreChartView, loadCharts } = context.testApi;
+    restoreChartView();
+    assert.equal(state.chartView, 'markets');
+    assert.equal(elements['#health-chart-grid'].hidden, true);
+    const first = loadCharts();
+    assert.equal(pending[0].url, '/api/charts');
+    setChartView('health');
+    assert.equal(elements['#asset-grid'].hidden, true);
+    assert.equal(elements['#chart-view-toggle'].textContent, 'Ver 4 mercados');
+    assert.equal(elements['#chart-view-toggle']['aria-pressed'], 'true');
+    for (const ticker of ['LLY', 'ABBV', 'MRK', 'UNH', 'JNJ']) {
+      assert.match(elements['#health-chart-grid'].innerHTML, new RegExp(`data-chart="${ticker}"`));
+    }
+    const second = loadCharts();
+    assert.equal(pending[1].url, '/api/charts?view=health');
+    pending[0].resolve({ ok: true, json: async () => ({ ok: true, marker: 'markets' }) });
+    await first;
+    assert.equal(state.charts, null);
+    pending[1].resolve({ ok: true, json: async () => ({ ok: true, marker: 'health' }) });
+    await second;
+    assert.equal(state.charts.marker, 'health');
+    setChartView('markets');
+    assert.equal(elements['#asset-grid'].hidden, false);
+    assert.equal(elements['#chart-view-toggle'].textContent, 'Ver 5 empresas Salud');
+    values['market-chart-view'] = 'health';
+    restoreChartView();
+    assert.equal(state.chartView, 'health');
+    assert.equal(elements['#health-chart-grid'].hidden, false);
+});
+
 test('scores remain independent and disappear when their market data expires', () => {
   let now = 0;
   const timers = [];

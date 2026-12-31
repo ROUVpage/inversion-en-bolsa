@@ -32,6 +32,37 @@ function setView(name) {
 }
 
 const CHART_TITLES = { live: 'EN DIRECTO', window: 'VENTANA DE HOY', session: 'ÚLTIMA SESIÓN' };
+const HEALTH_CHARTS = { LLY: 'Eli Lilly', ABBV: 'AbbVie', MRK: 'Merck & Co.', UNH: 'UnitedHealth Group', JNJ: 'Johnson & Johnson' };
+const CHART_VIEW_KEY = 'market-chart-view';
+
+function setChartView(view, persist = true) {
+  state.chartView = view === 'health' ? 'health' : 'markets';
+  state.charts = null;
+  const health = state.chartView === 'health';
+  $('#asset-grid').hidden = health;
+  $('#health-chart-grid').hidden = !health;
+  const toggle = $('#chart-view-toggle');
+  toggle.textContent = health ? 'Ver 4 mercados' : 'Ver 5 empresas Salud';
+  toggle.setAttribute('aria-pressed', String(health));
+  if (persist) {
+    try { localStorage.setItem(CHART_VIEW_KEY, state.chartView); }
+    catch (error) { showToast(`No se pudo guardar la vista de gráficas: ${error.message}`, true); }
+  }
+  if (health) {
+    $('#health-chart-grid').innerHTML = Object.entries(HEALTH_CHARTS).map(([ticker, name]) =>
+      `<article class="asset-card"><div class="ticker-name"><strong>${ticker}</strong><small>${name}</small></div><div class="chart-box" data-chart="${ticker}">${chartHtml(ticker)}</div></article>`
+    ).join('');
+  } else {
+    $$('[data-chart]', $('#asset-grid')).forEach((host) => { host.innerHTML = chartHtml(host.dataset.chart); });
+  }
+}
+
+function restoreChartView() {
+  let chartView = 'markets';
+  try { chartView = localStorage.getItem(CHART_VIEW_KEY) || 'markets'; }
+  catch (error) { showToast(`No se pudo recuperar la vista de gráficas: ${error.message}`, true); }
+  setChartView(chartView, false);
+}
 
 function chartHtml(ticker) {
   const data = state.charts;
@@ -67,12 +98,17 @@ function chartHtml(ticker) {
 }
 
 async function loadCharts() {
+  const view = state.chartView || 'markets';
+  let charts;
   try {
-    state.charts = await api('/api/charts');
+    charts = await api(view === 'health' ? '/api/charts?view=health' : '/api/charts');
   } catch (error) {
-    state.charts = { ok: false, error: error.message };
+    charts = { ok: false, error: error.message };
   }
-  $$('[data-chart]').forEach((host) => { host.innerHTML = chartHtml(host.dataset.chart); });
+  if ((state.chartView || 'markets') !== view) return;
+  state.charts = charts;
+  const grid = $(view === 'health' ? '#health-chart-grid' : '#asset-grid');
+  $$('[data-chart]', grid).forEach((host) => { host.innerHTML = chartHtml(host.dataset.chart); });
 }
 
 function requirementsHtml(req) {
@@ -392,6 +428,34 @@ async function loadTracker() {
   }
 }
 
+async function loadHealthAudit() {
+  const body = $('#audit-table-body');
+  try {
+    const audit = await api('/api/health-audit');
+    body.replaceChildren();
+    for (const record of [...audit.records].reverse()) {
+      const timestamp = new Date(record.timestamp);
+      const stamp = Number.isNaN(timestamp.getTime()) ? '—' :
+        `${timestamp.toLocaleString('es-ES', { timeZone: 'America/New_York' })} / ${timestamp.toLocaleString('es-ES', { timeZone: 'Europe/Madrid' })}`;
+      const result = record.resultado_final == null ? '—' : JSON.stringify(record.resultado_final);
+      const cells = [record.fecha, stamp, record.ticker, record.fase1_score, record.fase2_score,
+        record.score_total, record.veto == null ? '—' : record.veto ? 'Sí' : 'No', record.motivo_veto, record.motivo_bloqueo,
+        record.accion, record.precio_entrada, record.vwap, record.stop_loss, record.take_profit_x2, result];
+      const row = document.createElement('tr');
+      for (const value of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = value == null ? '—' : String(value);
+        row.appendChild(cell);
+      }
+      body.appendChild(row);
+    }
+    $('#audit-status').textContent = audit.error ? `Error de auditoría: ${audit.error}` :
+      audit.records.length ? `${audit.records.length} registros` : 'Sin registros de auditoría.';
+  } catch (error) {
+    $('#audit-status').textContent = `Auditoría no disponible: ${error.message}`;
+  }
+}
+
 function renderCountryOptions() {
   const countries = state.config.country_library;
   $('#country-filter').innerHTML = '<option value="">Todos los países</option>' + countries.map((country) => `<option value="${country.code}">${country.country}</option>`).join('');
@@ -549,6 +613,25 @@ async function loadCollectorStatus() {
     label.textContent = 'RECOLECTOR: PAUSADO';
     label.classList.add('paused');
     $('#collector-error').textContent = `Estado no disponible: ${error.message}`;
+  }
+}
+
+async function loadHealthCacheStatus() {
+  try {
+    const status = await api('/api/health-cache');
+    const companies = status.cache?.companies || {};
+    const details = ['LLY', 'ABBV', 'MRK', 'UNH', 'JNJ'].map((ticker) => {
+      const item = companies[ticker];
+      if (!item) return `${ticker}: pendiente`;
+      const valuation = item.status === 'ok' ? 'PER guardado' : `error ${item.error || 'desconocido'}`;
+      const financial = item.financial_status === 'partial' ? 'SEC parcial' : `SEC ${item.financial_error || 'pendiente'}`;
+      return `${ticker}: ${valuation} · ${financial}`;
+    }).join(' · ');
+    $('#health-cache-refresh').disabled = status.running;
+    $('#health-cache-status').textContent = `${status.notice} ${status.running ? 'Actualizando… · ' : ''}${details}${status.error ? ` · ${status.error}` : ''}`;
+  } catch (error) {
+    $('#health-cache-refresh').disabled = false;
+    $('#health-cache-status').textContent = `Caché PER no disponible: ${error.message}`;
   }
 }
 
@@ -719,6 +802,18 @@ function attachEvents() {
       showToast(error.message, true);
     }
   });
+  $('#health-cache-refresh').addEventListener('click', async () => {
+    const button = $('#health-cache-refresh');
+    button.disabled = true;
+    try {
+      await api('/api/health-cache/refresh', { method: 'POST' });
+      showToast('Actualización del PER iniciada.');
+      await loadHealthCacheStatus();
+    } catch (error) {
+      button.disabled = false;
+      showToast(error.message, true);
+    }
+  });
   $('#use-alpaca-balance').addEventListener('click', () => {
     const account = state.accountSummary;
     if (!account || account.simulated) {
@@ -756,6 +851,11 @@ async function init() {
     state.config = await api('/api/config');
     renderInputs();
     renderAssets(null, true);
+    restoreChartView();
+    $('#chart-view-toggle').addEventListener('click', () => {
+      setChartView(state.chartView === 'health' ? 'markets' : 'health');
+      loadCharts();
+    });
     renderCountryOptions();
     renderLibrary();
     renderPdfSources();
@@ -767,11 +867,14 @@ async function init() {
     await loadAutomaticStatus();
     await loadAutopilotStatus();
     await loadCollectorStatus();
+    await loadHealthCacheStatus();
     setInterval(loadAutopilotStatus, 5000);
     setInterval(loadAutomaticStatus, 30000);
     setInterval(loadCollectorStatus, 5000);
+    setInterval(loadHealthCacheStatus, 5000);
     await loadAccountSummary();
     await loadTracker();
+    await loadHealthAudit();
     loadCharts();
     setInterval(loadCharts, 10000);
     await refreshLiveAnalysis();
@@ -779,6 +882,7 @@ async function init() {
     setInterval(loadStatus, 30000);
     setInterval(loadAccountSummary, 30000);
     setInterval(loadTracker, 15000);
+    setInterval(loadHealthAudit, 30000);
   } catch (error) {
     showToast(`No se pudo iniciar el dashboard: ${error.message}`, true);
   }

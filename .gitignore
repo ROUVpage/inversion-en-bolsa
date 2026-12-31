@@ -11,3 +11,5 @@ auto_indicators.json
 authorized_indicators.json
 automatic_state.json
 *.tmp
+data/fase1_cache.json
+data/audit_log.json

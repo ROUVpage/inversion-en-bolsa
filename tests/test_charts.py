@@ -1,6 +1,7 @@
 import unittest
 from datetime import date, datetime
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from app.charts import ET, build_series, chart_range
 
@@ -13,6 +14,17 @@ SESSIONS = [(date(2026, 12, 28), at(28, 16)), (date(2026, 12, 29), at(29, 16))]
 
 
 class ChartTests(unittest.TestCase):
+    def test_chart_endpoint_keeps_market_and_health_views_separate(self):
+        from app import main
+
+        with patch.object(main.CHARTS, "snapshot", return_value={"symbols": {"QLD": []}}) as markets, \
+             patch.object(main.HEALTH_CHARTS, "snapshot", return_value={"symbols": {"LLY": []}}) as health:
+            self.assertEqual(main.market_charts()["symbols"], {"QLD": []})
+            self.assertEqual(main.market_charts("health")["symbols"], {"LLY": []})
+            markets.assert_called_once()
+            health.assert_called_once()
+            self.assertEqual(main.HEALTH_CHARTS.symbols, ["LLY", "ABBV", "MRK", "UNH", "JNJ"])
+
     def test_range_follows_the_decisive_window(self):
         cases = [
             (at(29, 9, 29), ("session", at(28, 9, 30), at(28, 16))),

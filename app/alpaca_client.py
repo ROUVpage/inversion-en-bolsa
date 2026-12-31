@@ -382,6 +382,9 @@ class AlpacaGateway:
         )
         return self._order_summary(order)
 
+    def close_position(self, ticker: str) -> dict[str, Any]:
+        return self._order_summary(self._trading_client().close_position(ticker))
+
     def submit_native_stop(
         self, ticker: str, quantity: float, stop_price: float, client_order_id: str
     ) -> dict[str, Any]:

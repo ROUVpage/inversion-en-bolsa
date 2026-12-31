@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import math
@@ -10,11 +11,11 @@ import uuid
 import urllib.request
 import re
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, TypedDict
 from zoneinfo import ZoneInfo
 
 from alpaca.common.exceptions import APIError
@@ -28,6 +29,9 @@ from app.alpaca_client import AlpacaGateway
 from app.auth import AuthenticationMiddleware
 from app.auto_scheduler import AutoScheduler, radar_delay
 from app.charts import ChartData
+from app.health_data import adapt_health_data
+from app.health_position_monitor import read_monitor_session
+from app.health_scoring import HEALTH_PRIORITY, select_health
 from app.macro_daily_report import FRED_INDICATOR_FIELDS, LIVE_INDICATOR_FIELDS, MacroDailyReport
 from app.market_data import MAX_DATA_AGE_SECONDS, MAX_ENTRY_PRICE_AGE_SECONDS, MarketData
 from app.news_sentiment import NEWS_MAX_POINTS, NEWS_NEUTRAL_POINTS
@@ -44,6 +48,166 @@ CONFIG: dict[str, Any] = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 GATEWAY = AlpacaGateway(CONFIG)
 MARKET = MarketData(GATEWAY, list(CONFIG["assets"]), CONFIG["execution"]["max_spread_pct"])
 CHARTS = ChartData(GATEWAY, list(CONFIG["assets"]))
+HEALTH_CHARTS = ChartData(GATEWAY, ["LLY", "ABBV", "MRK", "UNH", "JNJ"])
+
+
+HealthFetcher = Callable[[str, datetime], dict[str, Any]]
+
+
+def _health_assessment(
+    now: datetime, fetcher: HealthFetcher | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str | None]]:
+    now = now.astimezone(ZoneInfo("America/New_York"))
+    cache = read_state(STATE_ROOT / "data" / "fase1_cache.json", dict) if fetcher is None else None
+    companies = cache.get("companies", {}) if isinstance(cache, dict) else {}
+    if not isinstance(companies, dict):
+        raise ValueError("La caché de Salud contiene empresas inválidas.")
+    evaluations = {}
+    for ticker in HEALTH_PRIORITY:
+        entry = companies.get(ticker, {})
+        evidence: dict[str, object] = {}
+        evidence_as_of = None
+        if isinstance(entry, dict) and entry.get("financial_status") == "partial":
+            stamp = entry.get("financial_at_et")
+            try:
+                updated = datetime.fromisoformat(stamp) if isinstance(stamp, str) else None
+            except ValueError:
+                updated = None
+            financial = entry.get("financial")
+            if (updated is not None and updated.tzinfo is not None and updated <= now
+                    and (updated.astimezone(now.tzinfo).year, updated.astimezone(now.tzinfo).month)
+                    == (now.year, now.month) and isinstance(financial, dict)):
+                for key in ("revenue_and_eps_growth", "fcf_positive_and_growing", "leverage_below_2_5"):
+                    evidence[key] = financial.get(key)
+                evidence_as_of = stamp
+        if fetcher is None:
+            data = adapt_health_data(
+                ticker, now, alpaca={}, yahoo={}, evidence=evidence, pe=None,
+                veto_sources={}, evidence_as_of=evidence_as_of,
+                max_spread_pct=CONFIG["execution"]["max_spread_pct"],
+            )
+        else:
+            data = fetcher(ticker, now)
+        if not isinstance(data, dict):
+            raise ValueError(f"{ticker}: contrato de Salud inválido.")
+        missing_fields = data.get("missing_fields")
+        fallbacks = data.get("source_fallbacks")
+        if (not isinstance(data.get("evaluation"), dict)
+                or not isinstance(data.get("market"), dict)
+                or not isinstance(missing_fields, list)
+                or not all(isinstance(item, str) for item in missing_fields)
+                or not isinstance(fallbacks, dict)
+                or (data.get("ready") is not True and data.get("ready") is not False)
+                or (data.get("trading_safe") is not True and data.get("trading_safe") is not False)):
+            raise ValueError(f"{ticker}: contrato de Salud incompleto.")
+        evaluation = dict(data["evaluation"])
+        evaluation.update({
+            "ready": data["ready"], "missing_fields": missing_fields,
+            "source_fallbacks": fallbacks, "trading_safe": data["trading_safe"],
+        })
+        evaluations[ticker] = evaluation
+    for ticker in HEALTH_PRIORITY:
+        evaluation = evaluations[ticker]
+        if (evaluation["ready"] is not True or evaluation["trading_safe"] is not True
+                or evaluation["missing_fields"] or evaluation["source_fallbacks"]):
+            return evaluations, {"status": "blocked", "ticker": None,
+                                 "reason": f"{ticker}: datos incompletos o fuente no autorizada"}
+    return evaluations, select_health(evaluations)
+
+
+class HealthOrderPlan(TypedDict):
+    action: Literal["BLOCK", "BUY_HEALTH", "SKIP_DUPLICATE", "ETF_FALLBACK"]
+    ticker: str | None
+    burn_idempotency: bool
+    allow_etf_fallback: bool
+    audit_reason: str | None
+
+
+def plan_health_order(
+    evaluations: dict[str, dict[str, Any]],
+    session_date: date,
+    executed_keys: set[tuple[str, str]] | frozenset[tuple[str, str]],
+    protection_verified: bool,
+) -> HealthOrderPlan:
+    """Plan a session without changing idempotency state or sending orders.
+
+    Idempotency keys are (ET date in ISO format, health ticker). The protection
+    result must come from an independent verifier, not from this plan.
+    """
+    if not isinstance(session_date, date) or isinstance(session_date, datetime):
+        raise ValueError("La fecha de sesión ET debe ser una fecha sin hora.")
+    if not isinstance(protection_verified, bool):
+        raise ValueError("El estado de protección debe ser booleano.")
+    if not isinstance(executed_keys, (set, frozenset)):
+        raise ValueError("Las claves de idempotencia deben ser un conjunto.")
+    for key in executed_keys:
+        if (not isinstance(key, tuple) or len(key) != 2 or not isinstance(key[0], str)
+                or not isinstance(key[1], str) or key[1] not in HEALTH_PRIORITY):
+            raise ValueError("Clave de idempotencia de Salud inválida.")
+        try:
+            parsed = date.fromisoformat(key[0])
+        except ValueError as error:
+            raise ValueError("Fecha de idempotencia de Salud inválida.") from error
+        if parsed.isoformat() != key[0]:
+            raise ValueError("La fecha de idempotencia debe usar AAAA-MM-DD.")
+    if not isinstance(evaluations, dict):
+        raise ValueError("La evaluación de Salud debe ser un objeto.")
+
+    def blocked(reason: str, ticker: str | None = None) -> HealthOrderPlan:
+        return {
+            "action": "BLOCK", "ticker": ticker, "burn_idempotency": False,
+            "allow_etf_fallback": False, "audit_reason": reason,
+        }
+
+    if not protection_verified:
+        return blocked("Protección ante ejecuciones parciales no verificada.")
+    for ticker in HEALTH_PRIORITY:
+        item = evaluations.get(ticker)
+        if (not isinstance(item, dict) or item.get("ready") is not True
+                or item.get("trading_safe") is not True
+                or item.get("missing_fields") != [] or item.get("source_fallbacks") != {}
+                or item.get("missing") != []):
+            return blocked(f"{ticker}: datos incompletos o fuente no autorizada.", ticker)
+        if select_health(dict.fromkeys(HEALTH_PRIORITY, item))["status"] == "blocked":
+            return blocked(f"{ticker}: evaluación contradictoria o incompleta.", ticker)
+
+    selection = select_health(evaluations)
+    if selection["status"] == "blocked":
+        return blocked(selection["reason"] or "Evaluación de Salud incompleta.")
+    session_key = session_date.isoformat()
+    ticker = selection["ticker"]
+    if ticker is not None and (session_key, ticker) in executed_keys:
+        return {
+            "action": "SKIP_DUPLICATE", "ticker": ticker, "burn_idempotency": False,
+            "allow_etf_fallback": False, "audit_reason": "Compra de Salud ya registrada para la sesión.",
+        }
+    if any(day == session_key for day, _ in executed_keys):
+        return blocked("Ya existe una compra de Salud en esta sesión.", ticker)
+    if selection["status"] == "etf_fallback":
+        return {
+            "action": "ETF_FALLBACK", "ticker": None, "burn_idempotency": False,
+            "allow_etf_fallback": True, "audit_reason": None,
+        }
+    if selection["status"] != "selected" or ticker is None:
+        return blocked("Selección de Salud no verificable.")
+    return {
+        "action": "BUY_HEALTH", "ticker": ticker, "burn_idempotency": True,
+        "allow_etf_fallback": False, "audit_reason": None,
+    }
+
+
+def _assert_etf_fallback(now: datetime, fetcher: HealthFetcher | None = None) -> None:
+    now = now.astimezone(ZoneInfo("America/New_York"))
+    if now.time() < time.fromisoformat(CONFIG["execution"]["orb_confirm_time_et"]):
+        raise EntryDataUnavailableError("Salud pendiente: entradas ETF prohibidas antes de las 09:45 ET.")
+    _, selection = _health_assessment(now, fetcher) if fetcher is not None else _health_assessment(now)
+    if selection["status"] == "selected":
+        raise EntryDataUnavailableError(
+            f"Salud prioritaria: {selection['ticker']}; ETF bloqueados. "
+            "Compra de Salud bloqueada: protección inmediata de ejecuciones parciales no verificada."
+        )
+    if selection["status"] != "etf_fallback":
+        raise EntryDataUnavailableError(f"Salud pendiente: {selection['reason']}; ETF bloqueados.")
 
 
 def _with_live_indicators(
@@ -259,6 +423,58 @@ def auto_trade_enabled() -> bool:
     return os.getenv("AUTO_TRADE_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
 
 
+@contextmanager
+def _audit_file_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with (path.parent / ".audit_log.lock").open("a+b") as lock_file:
+        lock_file.seek(0, os.SEEK_END)
+        if lock_file.tell() == 0:
+            lock_file.write(b"\0")
+            lock_file.flush()
+        lock_file.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise RuntimeError("La auditoría está siendo modificada; cierre bloqueado.") from error
+        yield
+
+
+def _write_audit(path: Path, records: list[dict[str, Any]]) -> None:
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(records, handle, ensure_ascii=False, indent=2, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _health_exit_order_status(order: Any, ticker: str, *, order_id: str | None = None) -> tuple[str, str]:
+    if (not isinstance(order, dict) or order.get("symbol") != ticker or order.get("side") != "sell"
+            or not isinstance(order.get("id"), str) or not order["id"]
+            or (order_id is not None and order["id"] != order_id)):
+        raise ValueError("Respuesta de Alpaca no verificable.")
+    order_status = order.get("status")
+    if not isinstance(order_status, str):
+        raise ValueError("Estado de orden no verificable.")
+    order_status = order_status.lower().split(".")[-1]
+    states = {"new": "ACEPTADA", "accepted": "ACEPTADA", "pending_new": "ACEPTADA",
+              "pending_cancel": "ACEPTADA", "partially_filled": "PARCIAL", "filled": "EJECUTADA",
+              "rejected": "RECHAZADA", "canceled": "CANCELADA", "expired": "CANCELADA"}
+    if order_status not in states:
+        raise ValueError("Estado de orden pendiente de reconciliación.")
+    return states[order_status], f"Alpaca: {order_status}; orden {order['id']}."
+
+
 def _paper_budget(value: Any) -> float:
     try:
         amount = float(value)
@@ -282,6 +498,109 @@ def _remaining_stop_quantity(order: dict[str, Any]) -> Decimal:
     return max(Decimal(0), quantity - filled)
 
 
+def reconcile_protective_orders(
+    ticker: str,
+    position_qty: str | float | Decimal,
+    stop_loss: str | float | Decimal,
+    orders: list[dict[str, Any]],
+    *,
+    failed_cancellations: dict[str, str] | None = None,
+    quantity_tolerance: str | float | Decimal = Decimal("0.000000001"),
+    price_tolerance: str | float | Decimal = Decimal("0.0001"),
+) -> dict[str, Any]:
+    """Plan protective orders from a fresh broker snapshot; never execute the plan.
+
+    Only orders identified by the caller as protective may be passed. After any
+    cancellation, obtain a new position and order snapshot before submitting a stop.
+    """
+    def number(value: Any, name: str, *, positive: bool = False) -> Decimal:
+        if isinstance(value, bool):
+            raise ValueError(f"{name} debe ser numérico.")
+        try:
+            result = Decimal(str(value))
+        except (InvalidOperation, ValueError) as error:
+            raise ValueError(f"{name} debe ser numérico.") from error
+        if not result.is_finite() or result < 0 or (positive and result == 0):
+            raise ValueError(f"{name} debe ser finito y {'positivo' if positive else 'no negativo'}.")
+        return result
+
+    if not isinstance(ticker, str) or not ticker or ticker != ticker.upper():
+        raise ValueError("Ticker de protección inválido.")
+    position = number(position_qty, "La posición")
+    stop = number(stop_loss, "El stop", positive=True)
+    qty_tolerance = number(quantity_tolerance, "La tolerancia de cantidad")
+    stop_tolerance = number(price_tolerance, "La tolerancia de precio")
+    if not isinstance(orders, list):
+        raise ValueError("Las órdenes de protección deben ser una lista.")
+    failures = failed_cancellations if failed_cancellations is not None else {}
+    if (not isinstance(failures, dict)
+            or any(not isinstance(key, str) or not key or not isinstance(value, str) or not value
+                   for key, value in failures.items())):
+        raise ValueError("Los fallos de cancelación deben identificar la orden y el motivo.")
+
+    keep_id: str | None = None
+    cancel_ids: list[str] = []
+    waiting_ids: list[str] = []
+    seen: set[str] = set()
+    active_statuses = {"new", "accepted", "partially_filled"}
+    for order in orders:
+        if not isinstance(order, dict):
+            raise ValueError("Orden de protección inválida.")
+        order_id, symbol = order.get("id"), order.get("symbol")
+        if not isinstance(order_id, str) or not order_id or order_id in seen or symbol != ticker:
+            raise ValueError("La orden no tiene un identificador único o pertenece a otro ticker.")
+        seen.add(order_id)
+        status = order.get("status")
+        if not isinstance(status, str) or not status:
+            raise ValueError(f"Falta el estado de la orden {order_id}.")
+        status = status.lower().split(".")[-1]
+        if status not in active_statuses:
+            waiting_ids.append(order_id)
+            continue
+        side = order.get("side")
+        if not isinstance(side, str) or not side:
+            raise ValueError(f"Falta el lado de la orden {order_id}.")
+        quantity = number(order.get("qty"), f"Cantidad de {order_id}", positive=True)
+        filled = number(order.get("filled_qty"), f"Cantidad ejecutada de {order_id}")
+        if filled > quantity:
+            raise ValueError(f"La cantidad ejecutada de {order_id} supera la orden.")
+        order_stop = number(order.get("stop_price"), f"Stop de {order_id}", positive=True)
+        matches = (
+            position > 0 and side.lower().split(".")[-1] == "sell"
+            and quantity > filled
+            and abs((quantity - filled) - position) <= qty_tolerance
+            and abs(order_stop - stop) <= stop_tolerance
+        )
+        if matches and keep_id is None and order_id not in failures:
+            keep_id = order_id
+        elif order_id not in failures:
+            cancel_ids.append(order_id)
+
+    unsettled = bool(cancel_ids or waiting_ids or failures)
+    desired = None
+    if position > 0 and keep_id is None:
+        desired = {"symbol": ticker, "side": "sell", "qty": str(position), "stop_price": str(stop)}
+    reasons = []
+    if failures:
+        reasons.append("Cancelación fallida o no confirmada; revisión y reconciliación requeridas.")
+    if cancel_ids:
+        reasons.append("Cancelaciones pendientes de envío y confirmación.")
+    if waiting_ids:
+        reasons.append("Hay órdenes con estado pendiente o no verificable.")
+    if desired:
+        reasons.append("La posición aún no tiene una protección válida confirmada.")
+    return {
+        "cancel_order_ids": cancel_ids,
+        "waiting_order_ids": waiting_ids,
+        "failed_cancellations": dict(failures),
+        "keep_order_id": keep_id,
+        "desired_protective_order": desired,
+        "submit_protective_order": bool(desired and not unsettled),
+        "entry_blocked": bool(reasons),
+        "blocking_reasons": reasons,
+    }
+
+
 def _require_entry_state() -> None:
     missing = sorted(STATE_STARTUP_MISSING & CRITICAL_STATE_FILES)
     if missing:
@@ -297,6 +616,17 @@ async def lifespan(app: FastAPI):
         pass
     STATE_STARTUP_MISSING.update(validate_state_directory(STATE_ROOT))
     await asyncio.to_thread(EXECUTION.reconcile_on_startup)
+    position_provider = getattr(app.state, "health_position_provider", None)
+    if position_provider is not None:
+        if not callable(position_provider):
+            raise ValueError("El proveedor de posiciones de Salud debe ser invocable.")
+        SCHEDULER.health_position_provider = position_provider
+        SCHEDULER.health_position_error = None
+    exit_executor = getattr(app.state, "health_exit_executor", None)
+    if exit_executor is not None:
+        if not callable(exit_executor):
+            raise ValueError("El ejecutor de cierres de Salud debe ser invocable.")
+        SCHEDULER.health_exit_executor = exit_executor
     SCHEDULER.start()
     try:
         COLLECTOR.start()
@@ -950,6 +1280,8 @@ class ExecutionManager:
         self, allocation: float, price: float, phase: str, extended_hours: bool, native_stop_pct: float | None = None,
         verify_before_submit: Callable[[], None] | None = None,
     ) -> bool:
+        if self.state.get("ticker") not in CONFIG["assets"]:
+            raise EntryDataUnavailableError("Compra bloqueada: ticker no admitido; ejecución y riesgo de Salud aún no están integrados.")
         if self.state.get("entry_submission_pending"):
             raise RuntimeError("Una compra anterior no está confirmada; revisión de Alpaca requerida.")
         capital = float(self.state["capital_usd"])
@@ -985,6 +1317,12 @@ class ExecutionManager:
                 verify_before_submit()
             if phase == "PHASE2" and self._now_et().time() >= self._parse_et(CONFIG["execution"]["orb_entry_deadline_et"]):
                 raise RuntimeError("La ventana de entrada ORB ha terminado.")
+            if self.state["ticker"] in CONFIG["assets"]:
+                fetcher = AUTOMATIC.health_fetcher if isinstance(AUTOMATIC, AutomaticManager) else None
+                if fetcher is None:
+                    _assert_etf_fallback(self._now_et())
+                else:
+                    _assert_etf_fallback(self._now_et(), fetcher)
         except (OSError, ValueError, RuntimeError, APIError, RequestException):
             self.state["entry_submission_pending"] = None
             self._save_state()
@@ -1406,9 +1744,10 @@ EXECUTION = ExecutionManager()
 
 
 class AutomaticManager:
-    def __init__(self) -> None:
+    def __init__(self, health_fetcher: HealthFetcher | None = None) -> None:
         self.state_path = STATE_ROOT / "automatic_state.json"
         self.indicators_path = STATE_ROOT / "auto_indicators.json"
+        self.health_fetcher = health_fetcher
         self.task: asyncio.Task[None] | None = None
         self.lock = threading.RLock()
         self.enabled = os.getenv("AUTO_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
@@ -1426,6 +1765,10 @@ class AutomaticManager:
             "last_status": stored.get("last_status", "Esperando activación"),
             "last_error": stored.get("last_error"),
             "last_scores": stored.get("last_scores"),
+            "health_evaluations": stored.get("health_evaluations"),
+            "health_priority": stored.get("health_priority"),
+            "health_evaluated_at": stored.get("health_evaluated_at"),
+            "health_attempted_at": stored.get("health_attempted_at"),
             "orb_evaluation_date": stored.get("orb_evaluation_date"),
             "orb_rejected": stored.get("orb_rejected", {}),
             "source": "auto_indicators.json",
@@ -1567,6 +1910,19 @@ class AutomaticManager:
         if not auto_trade_enabled():
             self.state["last_status"] = "SIMULACIÓN"
             self.state["last_error"] = "AUTO_TRADE_ENABLED=false: órdenes automáticas desactivadas."
+            if now.time() >= time.fromisoformat(CONFIG["execution"]["orb_confirm_time_et"]):
+                self.state["health_attempted_at"] = now.isoformat()
+                try:
+                    self.state["health_evaluations"], self.state["health_priority"] = (
+                        _health_assessment(now, self.health_fetcher) if self.health_fetcher is not None
+                        else _health_assessment(now)
+                    )
+                    self.state["health_evaluated_at"] = now.isoformat()
+                except (OSError, ValueError) as error:
+                    self.state["health_evaluations"] = None
+                    self.state["health_priority"] = {"status": "blocked", "ticker": None, "reason": str(error)}
+                    self.state["health_evaluated_at"] = None
+                    self.state["last_error"] += f" Evaluación de Salud no disponible: {error}"
             try:
                 market = MARKET.snapshot(now)
                 payload = _with_live_indicators(self._read_local_payload(now), market)
@@ -1610,6 +1966,30 @@ class AutomaticManager:
             if not GATEWAY.is_trading_day(now.date()):
                 self.state["last_session"] = session
                 self.state["last_status"] = "No bursátil"
+                self._save()
+                return
+            self.state["health_evaluations"] = None
+            self.state["health_priority"] = {"status": "blocked", "ticker": None, "reason": "Evaluación pendiente"}
+            self.state["health_evaluated_at"] = None
+            self.state["health_attempted_at"] = now.isoformat()
+            try:
+                evaluations, selection = (
+                    _health_assessment(now, self.health_fetcher) if self.health_fetcher is not None
+                    else _health_assessment(now)
+                )
+                self.state["health_evaluations"] = evaluations
+                self.state["health_priority"] = selection
+                self.state["health_evaluated_at"] = now.isoformat()
+                if self.health_fetcher is None:
+                    _assert_etf_fallback(now)
+                else:
+                    _assert_etf_fallback(now, self.health_fetcher)
+            except (OSError, ValueError, RuntimeError) as error:
+                if self.state["health_evaluated_at"] is None:
+                    self.state["health_priority"] = {"status": "blocked", "ticker": None, "reason": str(error)}
+                self.state["last_status"] = "LIQUIDEZ"
+                self.state["last_error"] = str(error)
+                self.state["last_evaluation_at"] = now.isoformat()
                 self._save()
                 return
             market: dict[str, Any] = {}
@@ -1881,6 +2261,440 @@ class DailyAutopilot:
         self.last_news_check = None
         self.last_sondeo_check = None
 
+    def _exit_audit_event(
+        self, now: datetime, ticker: str, reason: str, status: str, detail: str,
+        *, idempotency_key: str | None = None, quantity: float | None = None,
+        position_id: str | None = None, broker_order_id: str | None = None,
+    ) -> str:
+        path = STATE_ROOT / "data" / "audit_log.json"
+        session = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        with self.lock, _audit_file_lock(path):
+            records = read_state(path, list)
+            if records is None:
+                records = []
+            if any(not isinstance(item, dict) or not isinstance(item.get("fecha"), str)
+                   or not isinstance(item.get("ticker"), str) for item in records):
+                raise ValueError("audit_log.json contiene registros inválidos.")
+            matching = [item for item in records if item["fecha"] == session and item["ticker"] == ticker]
+            if len(matching) > 1:
+                raise ValueError("La auditoría contiene registros duplicados para la sesión y ticker.")
+            if matching:
+                record = matching[0]
+            else:
+                record = {"fecha": session, "ticker": ticker, "timestamp": now.isoformat(),
+                          "resultado_final": None, "_pendiente_fase3": True}
+                records.append(record)
+            attempts = record.setdefault("salidas_automaticas", [])
+            if not isinstance(attempts, list) or any(
+                not isinstance(item, dict) or not isinstance(item.get("motivo"), str)
+                or not isinstance(item.get("eventos"), list) or not isinstance(item.get("enviado"), bool)
+                for item in attempts
+            ):
+                raise ValueError("El historial de cierres de Salud es inválido.")
+            attempt = next((item for item in attempts if item["motivo"] == reason), None)
+            if status == "PENDIENTE_ENVIO":
+                if attempt is not None and attempt["enviado"]:
+                    return "DUPLICADA"
+                if record.get("resultado_final") is not None:
+                    status, detail = "BLOQUEADA", "La auditoría ya contiene un cierre confirmado."
+                elif any(item["enviado"] and item.get("estado") != "RECHAZADA" for item in attempts):
+                    status, detail = "BLOQUEADA", "Existe otro cierre enviado o pendiente de reconciliación."
+                elif not idempotency_key or quantity is None or not position_id:
+                    raise ValueError("Faltan datos de reserva del cierre.")
+            elif status not in {"BLOQUEADA", "ACEPTADA", "PARCIAL", "EJECUTADA", "RECHAZADA", "CANCELADA", "INCIERTA"}:
+                raise ValueError("Estado de cierre inválido.")
+            if attempt is None:
+                attempt = {"motivo": reason, "enviado": False, "eventos": []}
+                attempts.append(attempt)
+            if status not in {"BLOQUEADA", "PENDIENTE_ENVIO"}:
+                if not attempt["enviado"] or attempt.get("clave_idempotencia") != idempotency_key:
+                    raise ValueError("No existe una reserva de cierre coincidente.")
+                if attempt.get("estado") in {"EJECUTADA", "RECHAZADA", "CANCELADA"}:
+                    return attempt["estado"]
+                if attempt.get("estado") == "PARCIAL" and status == "ACEPTADA":
+                    return "PARCIAL"
+            if status == "BLOQUEADA" and attempt["enviado"]:
+                return "DUPLICADA"
+            if status == "PENDIENTE_ENVIO":
+                attempt.update({"enviado": True, "clave_idempotencia": idempotency_key,
+                                "cantidad_observada": quantity, "position_id": position_id})
+            if broker_order_id is not None:
+                if not isinstance(broker_order_id, str) or not broker_order_id:
+                    raise ValueError("Identificador de Alpaca inválido.")
+                attempt["broker_order_id"] = broker_order_id
+            events = attempt["eventos"]
+            if not events or events[-1].get("estado") != status or events[-1].get("detalle") != detail:
+                events.append({"timestamp": now.isoformat(), "estado": status, "detalle": detail})
+                attempt["estado"] = status
+                _write_audit(path, records)
+            return status
+
+    def execute_exit_suggestions(
+        self, now: datetime, suggestions: dict[str, Any], gateway: Any, *, paper_execution_enabled: bool = False,
+    ) -> dict[str, str]:
+        """Submit fresh exit suggestions only when both Paper and automatic-trading gates are enabled."""
+        if now.utcoffset() is None or not isinstance(suggestions, dict) or not isinstance(paper_execution_enabled, bool):
+            raise ValueError("Contrato del ejecutor de cierres inválido.")
+        now = now.astimezone(ZoneInfo("America/New_York"))
+        results: dict[str, str] = {}
+        for ticker, position in suggestions.items():
+            if ticker not in HEALTH_PRIORITY or not isinstance(position, dict):
+                raise ValueError("Sugerencia de Salud inválida.")
+            plan = position.get("plan")
+            if plan is None or position.get("result") is not None:
+                continue
+            if not isinstance(plan, dict) or plan.get("ticker") != ticker:
+                raise ValueError("Plan de salida de Salud inválido.")
+            reason = plan.get("action")
+            if reason == "HOLD":
+                continue
+            if reason not in {"CLOSE_STOP", "CLOSE_TAKE_PROFIT_X2"}:
+                raise ValueError("Motivo de salida de Salud inválido.")
+
+            def block(message: str) -> None:
+                results[ticker] = self._exit_audit_event(now, ticker, reason, "BLOQUEADA", message)
+
+            try:
+                observed = datetime.fromisoformat(position.get("observed_at_et", ""))
+                if (observed.utcoffset() is None or not 0 <= (now - observed).total_seconds() <= 90
+                        or not isinstance(position.get("position_id"), str) or not position["position_id"].strip()):
+                    raise ValueError("La sugerencia no identifica una posición con precio reciente.")
+                numbers = []
+                for field in ("entry_price", "current_price", "stop_loss", "take_profit_x2"):
+                    value = plan.get(field)
+                    if isinstance(value, bool):
+                        raise ValueError(f"{field} inválido.")
+                    number = Decimal(str(value))
+                    if not number.is_finite() or number <= 0:
+                        raise ValueError(f"{field} inválido.")
+                    numbers.append(number)
+                entry, current, stop, target = numbers
+                if target != entry * 2 or (reason == "CLOSE_STOP" and (current > stop or current >= target)) \
+                        or (reason == "CLOSE_TAKE_PROFIT_X2" and current < target):
+                    raise ValueError("La señal de salida no coincide con sus precios.")
+            except (TypeError, ValueError, InvalidOperation) as error:
+                block(str(error))
+                continue
+            if not paper_execution_enabled or not auto_trade_enabled():
+                block("Ejecución Paper o AUTO_TRADE_ENABLED desactivado.")
+                continue
+            try:
+                source = position.get("execution_source")
+                if (not isinstance(source, dict) or source.get("verified") is not True
+                        or source.get("mode") != "live" or source.get("trading_safe") is not True
+                        or source.get("source") != "alpaca" or source.get("fallbacks") != {}):
+                    raise ValueError("La fuente de la sugerencia no está verificada para operar.")
+                if (gateway.is_paper is not True
+                        or gateway.config["safety"]["paper_trading_default"] is not True):
+                    raise ValueError("La cuenta Paper no está verificada.")
+                close = gateway.market_close_et(now.date())
+                if (now.weekday() >= 5 or now.time() < time(9, 30) or close is None
+                        or close.utcoffset() is None or now >= close):
+                    raise ValueError("Fuera de la sesión regular verificable.")
+                orders = gateway.get_open_orders()
+                if not isinstance(orders, list):
+                    raise ValueError("Las órdenes abiertas no son verificables.")
+                pending = list(orders)
+                while pending:
+                    order = pending.pop()
+                    if not isinstance(order, dict) or not isinstance(order.get("symbol"), str):
+                        raise ValueError("Hay órdenes abiertas no verificables.")
+                    legs = order.get("legs", [])
+                    if not isinstance(legs, list):
+                        raise ValueError("Las órdenes relacionadas no son verificables.")
+                    pending.extend(legs)
+                    if order["symbol"] == ticker:
+                        raise ValueError("Hay órdenes abiertas para el ticker; requiere reconciliación.")
+                broker_position = gateway.get_position(ticker)
+                if not isinstance(broker_position, dict):
+                    raise ValueError("No hay una posición abierta verificable.")
+                raw_qty, raw_entry = broker_position.get("qty"), broker_position.get("avg_entry_price")
+                if isinstance(raw_qty, bool) or isinstance(raw_entry, bool):
+                    raise ValueError("La posición de Alpaca no es verificable.")
+                broker_qty, broker_entry = Decimal(str(raw_qty)), Decimal(str(raw_entry))
+                if (not broker_qty.is_finite() or broker_qty <= 0 or not broker_entry.is_finite()
+                        or abs(broker_entry - entry) > Decimal("0.0001")):
+                    raise ValueError("La posición de Alpaca no coincide con la sugerencia.")
+                trade = gateway.market_snapshot(ticker).latest_trade
+                trade_at = trade.timestamp
+                broker_price = Decimal(str(trade.price))
+                if (not isinstance(trade_at, datetime) or trade_at.utcoffset() is None
+                        or not -5 <= (now - trade_at).total_seconds() <= 30
+                        or not broker_price.is_finite() or broker_price <= 0
+                        or (reason == "CLOSE_STOP" and (broker_price > stop or broker_price >= target))
+                        or (reason == "CLOSE_TAKE_PROFIT_X2" and broker_price < target)):
+                    raise ValueError("Alpaca no confirma la señal con un precio reciente.")
+                quantity = _floor_fractional_quantity(broker_qty)
+                if quantity <= 0 or quantity != broker_qty:
+                    raise ValueError("La cantidad de la posición no es representable con seguridad.")
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, InvalidOperation, RuntimeError, APIError, RequestException) as error:
+                block(str(error))
+                continue
+
+            suffix = "STOP" if reason == "CLOSE_STOP" else "X2"
+            key = f"HEALTH-{now:%Y%m%d}-{ticker}-{suffix}"
+            reserved = self._exit_audit_event(now, ticker, reason, "PENDIENTE_ENVIO", "Envío reservado.",
+                                              idempotency_key=key, quantity=float(quantity),
+                                              position_id=position["position_id"])
+            if reserved != "PENDIENTE_ENVIO":
+                results[ticker] = reserved
+                continue
+            if not auto_trade_enabled():
+                results[ticker] = self._exit_audit_event(
+                    now, ticker, reason, "INCIERTA", "Flag desactivado tras reservar; revisión requerida.",
+                    idempotency_key=key,
+                )
+                continue
+            try:
+                order = gateway.close_position(ticker)
+                status, detail = _health_exit_order_status(order, ticker)
+                broker_order_id = order["id"]
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, APIError, RequestException) as error:
+                status, detail = "INCIERTA", f"Envío no confirmado; reconciliación requerida: {error}"
+                broker_order_id = None
+            results[ticker] = self._exit_audit_event(now, ticker, reason, status, detail,
+                                                       idempotency_key=key, broker_order_id=broker_order_id)
+        return results
+
+    def reconcile_exit_orders(self, now: datetime, gateway: Any) -> None:
+        if now.utcoffset() is None:
+            raise ValueError("La fecha de reconciliación debe incluir zona horaria.")
+        now = now.astimezone(ZoneInfo("America/New_York"))
+        records = read_state(STATE_ROOT / "data" / "audit_log.json", list)
+        if records is None:
+            return
+        if any(not isinstance(item, dict) or not isinstance(item.get("fecha"), str)
+               or not isinstance(item.get("ticker"), str) for item in records):
+            raise ValueError("audit_log.json contiene registros inválidos.")
+        for record in records:
+            if record["fecha"] != now.date().isoformat() or record["ticker"] not in HEALTH_PRIORITY:
+                continue
+            attempts = record.get("salidas_automaticas", [])
+            if not isinstance(attempts, list):
+                raise ValueError("El historial de cierres de Salud es inválido.")
+            for attempt in attempts:
+                if not isinstance(attempt, dict):
+                    raise ValueError("El historial de cierres de Salud es inválido.")
+                if not attempt.get("enviado") or attempt.get("estado") not in {
+                    "PENDIENTE_ENVIO", "ACEPTADA", "PARCIAL", "INCIERTA"
+                }:
+                    continue
+                key, reason = attempt.get("clave_idempotencia"), attempt.get("motivo")
+                if not isinstance(key, str) or not key or reason not in {
+                    "CLOSE_STOP", "CLOSE_TAKE_PROFIT_X2"
+                }:
+                    raise ValueError("La orden pendiente de Salud es inválida.")
+                try:
+                    if gateway.is_paper is not True or gateway.config["safety"]["paper_trading_default"] is not True:
+                        raise ValueError("La cuenta Paper no está verificada.")
+                    order_id = attempt.get("broker_order_id")
+                    if not isinstance(order_id, str) or not order_id:
+                        raise ValueError("Falta el identificador de Alpaca; revisión manual requerida.")
+                    order = gateway.get_order(order_id=order_id)
+                    status, detail = _health_exit_order_status(order, record["ticker"], order_id=order_id)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, APIError, RequestException) as error:
+                    status, detail = "INCIERTA", f"Consulta no confirmada; reconciliación requerida: {error}"
+                self._exit_audit_event(now, record["ticker"], reason, status, detail, idempotency_key=key)
+
+    def write_phase3_audit(self, now: datetime) -> None:
+        if now.tzinfo is None:
+            raise ValueError("La fecha de auditoría debe incluir zona horaria.")
+        now = now.astimezone(ZoneInfo("America/New_York"))
+        session = now.date().isoformat()
+        path = STATE_ROOT / "data" / "audit_log.json"
+        with self.lock, _audit_file_lock(path):
+            records = read_state(path, list)
+            if records is None:
+                records = []
+            if any(not isinstance(item, dict) or not isinstance(item.get("fecha"), str)
+                   or not isinstance(item.get("ticker"), str) for item in records):
+                raise ValueError("audit_log.json contiene registros inválidos.")
+            monitored = read_monitor_session(STATE_ROOT, session)
+            with AUTOMATIC.lock:
+                with EXECUTION.lock:
+                    automatic = copy.deepcopy(AUTOMATIC.state)
+                    execution = copy.deepcopy(EXECUTION.state or {})
+            try:
+                evaluated_at = datetime.fromisoformat(automatic.get("health_evaluated_at") or "")
+            except (TypeError, ValueError):
+                evaluated_at = None
+            current = (evaluated_at is not None and evaluated_at.tzinfo is not None
+                       and evaluated_at.astimezone(ZoneInfo("America/New_York")).date() == now.date()
+                       and evaluated_at <= now)
+            evaluations = automatic.get("health_evaluations") if current else {}
+            if not isinstance(evaluations, dict):
+                evaluations = {}
+            try:
+                attempted_at = datetime.fromisoformat(automatic.get("health_attempted_at") or "")
+            except (TypeError, ValueError):
+                attempted_at = None
+            attempt_current = (attempted_at is not None and attempted_at.tzinfo is not None
+                               and attempted_at.astimezone(ZoneInfo("America/New_York")).date() == now.date()
+                               and attempted_at <= now)
+            priority = automatic.get("health_priority") if attempt_current else None
+            priority_reason = priority.get("reason") if isinstance(priority, dict) else None
+            paper_session = execution.get("mode") == "paper" and execution.get("session_date_et") == session
+            execution_ticker = execution.get("ticker")
+            monitored_execution = monitored.get(execution_ticker, {}) if isinstance(execution_ticker, str) else {}
+            if (paper_session and isinstance(execution.get("result"), dict)
+                    and monitored_execution.get("result") is not None
+                    and monitored_execution["result"] != execution["result"]):
+                raise ValueError("Los resultados de ejecución y del monitor de Salud son contradictorios.")
+            changed = False
+            for ticker in HEALTH_PRIORITY:
+                existing_record = next(
+                    (item for item in records if item["fecha"] == session and item["ticker"] == ticker), None
+                )
+                if existing_record is not None and not existing_record.get("_pendiente_fase3"):
+                    if paper_session and execution.get("ticker") == ticker and isinstance(execution.get("result"), dict):
+                        record = next(item for item in records if item["fecha"] == session and item["ticker"] == ticker)
+                        phase2 = execution.get("phase2") if isinstance(execution.get("phase2"), dict) else {}
+                        stop = execution.get("stop_order") if isinstance(execution.get("stop_order"), dict) else {}
+                        updates = {
+                            "resultado_final": execution["result"],
+                            "accion": "COMPRA_CONFIRMADA" if execution.get("entry_fills") else None,
+                            "precio_entrada": execution.get("average_entry_price"),
+                            "vwap": phase2.get("vwap"), "stop_loss": stop.get("stop_price"),
+                            "take_profit_x2": execution.get("take_profit_x2"),
+                        }
+                        for key, value in updates.items():
+                            if value is not None and record.get(key) != value:
+                                record[key] = value
+                                changed = True
+                    continue
+                evaluation = evaluations.get(ticker)
+                evaluation = evaluation if isinstance(evaluation, dict) else {}
+                eligible = evaluation.get("eligible")
+                if eligible is not True and eligible is not False:
+                    eligible = None
+                action = "NO_EVALUADO" if eligible is None else "ELEGIBLE_SIN_ORDEN" if eligible is True else "SIN_ENTRADA"
+                missing = evaluation.get("missing_fields", evaluation.get("missing"))
+                if isinstance(missing, list) and all(isinstance(item, str) for item in missing) and missing:
+                    block_reason = "Datos no verificables: " + ", ".join(missing)
+                elif evaluation.get("trading_safe") is False or evaluation.get("source_fallbacks"):
+                    block_reason = "Datos de prueba o respaldo no autorizados para operar."
+                elif (eligible is True and isinstance(priority, dict)
+                      and priority.get("status") == "selected" and priority.get("ticker") == ticker
+                      and not (paper_session and execution.get("ticker") == ticker
+                               and (execution.get("entry_orders") or execution.get("entry_submission_pending")))):
+                    error = automatic.get("last_error")
+                    block_reason = error if isinstance(error, str) and error else "Ejecución y protección de Salud no integradas."
+                elif eligible is not True and isinstance(evaluation.get("reason"), str):
+                    block_reason = evaluation["reason"]
+                elif eligible is None and isinstance(priority_reason, str) and priority_reason:
+                    block_reason = priority_reason
+                elif eligible is None:
+                    block_reason = "Sin evaluación verificable de la sesión."
+                else:
+                    block_reason = None
+                tracked = paper_session and execution.get("ticker") == ticker
+                if tracked and execution.get("entry_fills"):
+                    action = "COMPRA_CONFIRMADA"
+                elif tracked and execution.get("entry_orders"):
+                    action = "ORDEN_ENVIADA"
+                elif tracked and execution.get("entry_submission_pending"):
+                    action = "ORDEN_PENDIENTE_CONFIRMACION"
+                phase2 = execution.get("phase2") if tracked and isinstance(execution.get("phase2"), dict) else {}
+                stop = execution.get("stop_order") if tracked and isinstance(execution.get("stop_order"), dict) else {}
+                new_record = {
+                    "fecha": session, "timestamp": now.isoformat(), "ticker": ticker,
+                    "fase1_score": evaluation.get("fase1_score"), "fase2_score": evaluation.get("fase2_score"),
+                    "score_total": evaluation.get("score_total"), "veto": evaluation.get("veto"),
+                    "motivo_veto": evaluation.get("reason") if evaluation.get("veto") is True else None,
+                    "motivo_bloqueo": block_reason, "missing_fields": missing,
+                    "accion": action, "precio_entrada": execution.get("average_entry_price") if tracked else None,
+                    "vwap": phase2.get("vwap"), "stop_loss": stop.get("stop_price"),
+                    "take_profit_x2": execution.get("take_profit_x2") if tracked else None,
+                    "resultado_final": execution.get("result") if tracked else None,
+                }
+                if existing_record is None:
+                    records.append(new_record)
+                else:
+                    if new_record["resultado_final"] is None:
+                        new_record["resultado_final"] = existing_record.get("resultado_final")
+                    elif (existing_record.get("resultado_final") is not None
+                          and existing_record["resultado_final"] != new_record["resultado_final"]):
+                        raise ValueError("El resultado previo contradice el resultado de ejecución.")
+                    existing_record.update(new_record)
+                    existing_record.pop("_pendiente_fase3", None)
+                changed = True
+            for ticker, position in monitored.items():
+                record = next(item for item in records if item["fecha"] == session and item["ticker"] == ticker)
+                plan = position.get("plan")
+                result = position.get("result")
+                if plan is not None and not isinstance(plan, dict):
+                    raise ValueError("Plan del monitor de Salud inválido.")
+                if result is not None and not isinstance(result, dict):
+                    raise ValueError("Resultado del monitor de Salud inválido.")
+                updates = {}
+                if plan is not None:
+                    updates.update({"salida_sugerida": plan.get("action"), "stop_sugerido": plan.get("stop_loss"),
+                                    "salida_sugerida_observada_et": position.get("observed_at_et")})
+                if result is not None:
+                    position_id = position.get("position_id")
+                    if not isinstance(position_id, str) or not position_id:
+                        raise ValueError("Falta la identidad del resultado de Salud.")
+                    if (record.get("resultado_final") is not None and record["resultado_final"] != result
+                            and record.get("health_position_id") != position_id):
+                        raise ValueError("El resultado de Salud contradice otro resultado registrado.")
+                    updates.update({"resultado_final": result, "health_position_id": position_id})
+                for key, value in updates.items():
+                    if record.get(key) != value:
+                        record[key] = value
+                        changed = True
+            if not changed:
+                return
+            _write_audit(path, records)
+
+    def phase3_audit_needs_update(self, now: datetime) -> bool:
+        if now.tzinfo is None:
+            raise ValueError("La fecha de auditoría debe incluir zona horaria.")
+        session = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        with self.lock:
+            with EXECUTION.lock:
+                execution = copy.deepcopy(EXECUTION.state or {})
+            ticker, result = execution.get("ticker"), execution.get("result")
+            execution_result = (execution.get("mode") == "paper" and execution.get("session_date_et") == session
+                                and ticker in HEALTH_PRIORITY and isinstance(result, dict))
+            monitored = read_monitor_session(STATE_ROOT, session)
+            monitored_execution = monitored.get(ticker, {}) if isinstance(ticker, str) else {}
+            if (execution_result and monitored_execution.get("result") is not None
+                    and monitored_execution["result"] != result):
+                raise ValueError("Los resultados de ejecución y del monitor de Salud son contradictorios.")
+            records = read_state(STATE_ROOT / "data" / "audit_log.json", list)
+            if records is not None and any(not isinstance(item, dict) or not isinstance(item.get("fecha"), str)
+                                           or not isinstance(item.get("ticker"), str) for item in records):
+                raise ValueError("audit_log.json contiene registros inválidos.")
+            if records is not None and any(item["fecha"] == session and item.get("_pendiente_fase3") for item in records):
+                return True
+            if not execution_result and not monitored:
+                return False
+            if records is None:
+                return True
+            if execution_result:
+                matching = next((item for item in records if item["fecha"] == session and item["ticker"] == ticker), None)
+                if matching is None or matching.get("resultado_final") != result:
+                    return True
+            for symbol, position in monitored.items():
+                matching = next((item for item in records if item["fecha"] == session and item["ticker"] == symbol), None)
+                if matching is None:
+                    return True
+                plan, monitored_result = position.get("plan"), position.get("result")
+                if plan is not None:
+                    if not isinstance(plan, dict):
+                        raise ValueError("Plan del monitor de Salud inválido.")
+                    if (matching.get("salida_sugerida") != plan.get("action")
+                            or matching.get("stop_sugerido") != plan.get("stop_loss")
+                            or matching.get("salida_sugerida_observada_et") != position.get("observed_at_et")):
+                        return True
+                if monitored_result is not None:
+                    if not isinstance(monitored_result, dict):
+                        raise ValueError("Resultado del monitor de Salud inválido.")
+                    if (matching.get("resultado_final") != monitored_result
+                            or matching.get("health_position_id") != position.get("position_id")):
+                        return True
+            return False
+
     def _read_state(self) -> dict[str, Any]:
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -2100,7 +2914,16 @@ class DailyAutopilot:
 
 
 AUTOPILOT = DailyAutopilot()
-SCHEDULER = AutoScheduler(ROOT, GATEWAY, AUTOPILOT, COLLECTOR, state_root=STATE_ROOT)
+
+
+def _execute_health_exits(now: datetime, suggestions: dict[str, Any]) -> dict[str, str]:
+    enabled = os.getenv("HEALTH_PAPER_EXIT_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+    AUTOPILOT.reconcile_exit_orders(now, GATEWAY)
+    return AUTOPILOT.execute_exit_suggestions(now, suggestions, GATEWAY, paper_execution_enabled=enabled)
+
+
+SCHEDULER = AutoScheduler(ROOT, GATEWAY, AUTOPILOT, COLLECTOR, state_root=STATE_ROOT,
+                          health_exit_executor=_execute_health_exits)
 
 
 def _compare(value: Any, condition: dict[str, Any]) -> bool:
@@ -2502,9 +3325,10 @@ def autopilot_status() -> dict[str, Any]:
 
 
 @app.get("/api/charts")
-def market_charts() -> dict[str, Any]:
+def market_charts(view: Literal["markets", "health"] = "markets") -> dict[str, Any]:
     try:
-        return CHARTS.snapshot(EXECUTION._now_et())
+        charts = HEALTH_CHARTS if view == "health" else CHARTS
+        return charts.snapshot(EXECUTION._now_et())
     except Exception as error:
         logging.getLogger("uvicorn.error").warning("Gráficas no disponibles: %s", error)
         return {"ok": False, "error": str(error)}
@@ -2531,6 +3355,38 @@ def automatic_configure(request: AutomaticModeRequest) -> dict[str, Any]:
 async def macro_study_run_now() -> dict[str, str]:
     try:
         await SCHEDULER.start_manual()
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "running"}
+
+
+@app.get("/api/health-cache")
+def health_cache_status() -> dict[str, Any]:
+    try:
+        cache = read_state(STATE_ROOT / "data" / "fase1_cache.json", dict)
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {
+        "running": SCHEDULER.health_task is not None and not SCHEDULER.health_task.done(),
+        "error": SCHEDULER.health_error,
+        "cache": cache,
+        "notice": "PER y datos SEC parciales; la Fase 1 y las órdenes de Salud no están integradas.",
+    }
+
+
+@app.get("/api/health-audit")
+def health_audit() -> dict[str, Any]:
+    try:
+        records = read_state(STATE_ROOT / "data" / "audit_log.json", list)
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {"records": records if records is not None else [], "error": SCHEDULER.phase3_error}
+
+
+@app.post("/api/health-cache/refresh", status_code=202)
+async def health_cache_refresh() -> dict[str, str]:
+    try:
+        await SCHEDULER.start_manual_health_cache()
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return {"status": "running"}

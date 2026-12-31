@@ -9,9 +9,11 @@ from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 from app.alpaca_client import AlpacaGateway
+from app.health_data import adapt_health_data
+from app.health_scoring import SCORE_RULES
 from fastapi import HTTPException
 
-from app.main import AutomaticManager, AutomaticModeRequest, DailyAutopilot, EntryDataUnavailableError, EntryVetoError, ExecutionManager, _eligible_results, _orb_candidates, automatic_configure
+from app.main import AutomaticManager, AutomaticModeRequest, DailyAutopilot, EntryDataUnavailableError, EntryVetoError, ExecutionManager, _assert_etf_fallback, _eligible_results, _health_assessment, _orb_candidates, automatic_configure
 
 
 ET = ZoneInfo("America/New_York")
@@ -35,7 +37,228 @@ def orb_indicators():
     }
 
 
+def assessment_result(eligible):
+    return {
+        "ready": True, "trading_safe": True, "missing_fields": [], "source_fallbacks": {},
+        "market": {},
+        "evaluation": {"eligible": eligible, "score_total": 85 if eligible else 55, "veto": False, "missing": []},
+    }
+
+
+def source_contract(ticker, now, *, eligible=False, missing=None, fallback=False):
+    stamp = now.isoformat()
+    market = {
+        "price": {"value": 100, "as_of": stamp},
+        "spread": {"bid": 99.99, "ask": 100, "as_of": stamp},
+        "orb_15m": {"open": 98, "high": 101, "low": 97, "close": 100, "complete": True, "as_of": stamp},
+        "vwap": {"value": 99, "as_of": stamp}, "rvol": {"value": 1.2, "as_of": stamp},
+        "pdh": {"value": 105, "as_of": stamp}, "pdl": {"value": 95, "as_of": stamp},
+    }
+    if missing:
+        del market[missing]
+    yahoo = {"price": market.pop("price")} if fallback else {}
+    source_names = ("sec_8k", "yahoo_news", "fda", "cms") if ticker == "UNH" else ("sec_8k", "yahoo_news", "fda")
+    return adapt_health_data(
+        ticker, now, alpaca=market, yahoo=yahoo,
+        evidence={key: eligible for rules in SCORE_RULES.values() for key in rules},
+        evidence_as_of=stamp,
+        pe={"current": 15 if eligible else 25, "historical_mean": 20, "current_as_of": stamp},
+        veto_sources={name: {"veto": False, "checked_at": stamp, "coverage_hours": 48} for name in source_names},
+        max_spread_pct=0.08,
+    )
+
+
 class AutoSafetyTests(unittest.TestCase):
+    def test_incomplete_health_cache_blocks_fallback_without_inventing_a_score(self):
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)):
+            evaluations, selection = _health_assessment(et(9, 47))
+        self.assertEqual(selection["status"], "blocked")
+        self.assertTrue(all(item["eligible"] is None for item in evaluations.values()))
+        self.assertTrue(all(item["score_total"] is None for item in evaluations.values()))
+        for item in evaluations.values():
+            self.assertFalse(item["ready"])
+            self.assertEqual(item["source_fallbacks"], {})
+            self.assertTrue({"orb_15m", "vwap", "spread", "rvol", "pdh", "pdl", "price",
+                             "veto_sources.sec_8k"}.issubset(item["missing_fields"]))
+
+    def test_incomplete_health_inputs_block_even_when_scores_appear_eligible(self):
+        approved = {"eligible": True, "score_total": 85, "veto": False, "missing": []}
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)), \
+             patch("app.health_data.evaluate_health", return_value=approved.copy()), \
+             patch("app.main.GATEWAY") as gateway:
+            evaluations, selection = _health_assessment(et(9, 47))
+            self.assertEqual(selection["status"], "blocked")
+            self.assertFalse(evaluations["LLY"]["ready"])
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {"capital_usd": 30, "ticker": "QLD", "session_id": "test", "entry_orders": []}
+            gateway.is_fractionable.return_value = True
+            gateway.get_open_orders.return_value = []
+            gateway.get_open_positions.return_value = []
+            with patch.object(manager, "_now_et", return_value=et(9, 47)):
+                with self.assertRaises(EntryDataUnavailableError):
+                    manager._submit_buy(1, 100, "PHASE2", False)
+            gateway.submit_limit_buy.assert_not_called()
+
+    def test_injected_provider_blocks_unsafe_data_and_audits_reason(self):
+        for scenario in ("missing", "fallback"):
+            with self.subTest(scenario=scenario), TemporaryDirectory() as directory, \
+                 patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+                 patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.GATEWAY") as gateway, \
+                 patch("app.main.EXECUTION") as execution:
+                fetcher = MagicMock(side_effect=lambda ticker, now: source_contract(
+                    ticker, now, missing="vwap" if ticker == "LLY" and scenario == "missing" else None,
+                    fallback=ticker == "LLY" and scenario == "fallback",
+                ))
+                automatic = AutomaticManager(health_fetcher=fetcher)
+                automatic.state["enabled"] = True
+                execution._now_et.return_value = et(9, 47)
+                execution._parse_et.side_effect = lambda value: datetime.strptime(value, "%H:%M:%S").time()
+                execution._is_active.return_value = False
+                execution.state = {}
+                gateway.status.return_value = {"configured": True, "paper": True}
+                gateway.is_trading_day.return_value = True
+                automatic._tick()
+                self.assertEqual(automatic.state["health_priority"]["status"], "blocked")
+                execution.start.assert_not_called()
+                gateway.submit_limit_buy.assert_not_called()
+                with patch("app.main.AUTOMATIC", automatic):
+                    DailyAutopilot().write_phase3_audit(et(16, 5))
+                records = json.loads((Path(directory) / "data" / "audit_log.json").read_text(encoding="utf-8"))
+                if scenario == "missing":
+                    self.assertIn("vwap", records[0]["missing_fields"])
+                else:
+                    self.assertEqual(records[0]["missing_fields"], [])
+                self.assertIsNotNone(records[0]["motivo_bloqueo"])
+
+    def test_injected_provider_selection_blocks_etfs_and_unprotected_health_order(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.GATEWAY") as gateway, \
+             patch("app.main.EXECUTION") as execution:
+            fetcher = MagicMock(side_effect=lambda ticker, now: source_contract(ticker, now, eligible=ticker == "ABBV"))
+            automatic = AutomaticManager(health_fetcher=fetcher)
+            automatic.state["enabled"] = True
+            execution._now_et.return_value = et(9, 47)
+            execution._parse_et.side_effect = lambda value: datetime.strptime(value, "%H:%M:%S").time()
+            execution._is_active.return_value = False
+            gateway.status.return_value = {"configured": True, "paper": True}
+            gateway.is_trading_day.return_value = True
+            automatic._tick()
+            self.assertEqual(automatic.state["health_priority"]["ticker"], "ABBV")
+            execution.start.assert_not_called()
+            gateway.submit_limit_buy.assert_not_called()
+
+    def test_injected_provider_enables_etf_fallback_only_for_complete_rejections(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+             patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.GATEWAY") as gateway, \
+             patch("app.main.EXECUTION") as execution, patch("app.main.MARKET") as market, \
+             patch("app.main._orb_candidates", return_value=({"QLD": {"score_total": 85, "state": "Operable"}}, [])), \
+             patch("app.main._recommend", return_value="QLD"):
+            fetcher = MagicMock(side_effect=lambda ticker, now: source_contract(ticker, now))
+            automatic = AutomaticManager(health_fetcher=fetcher)
+            automatic.state["enabled"] = True
+            execution._now_et.return_value = et(9, 47)
+            execution._parse_et.side_effect = lambda value: datetime.strptime(value, "%H:%M:%S").time()
+            execution._is_active.return_value = False
+            execution.start.return_value = {"started": True}
+            gateway.status.return_value = {"configured": True, "paper": True}
+            gateway.is_trading_day.return_value = True
+            market.snapshot.return_value = orb_market()
+            market.eligible.return_value = True
+            with patch.object(automatic, "_entry_indicators", return_value=orb_indicators()):
+                automatic._tick()
+                automatic._tick()
+                restarted = AutomaticManager(health_fetcher=fetcher)
+                restarted.state["enabled"] = True
+                restarted._tick()
+            self.assertEqual(automatic.state["health_priority"]["status"], "etf_fallback")
+            execution.start.assert_called_once()
+            self.assertEqual(automatic.state["last_entry_session"], "2026-12-23")
+
+    def test_injected_provider_is_checked_again_before_etf_order(self):
+        with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)), \
+             patch("app.main.GATEWAY") as gateway:
+            eligible = {"value": False}
+            fetcher = lambda ticker, now: assessment_result(eligible["value"] and ticker == "LLY")
+            automatic = AutomaticManager(health_fetcher=fetcher)
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {"capital_usd": 30, "ticker": "QLD", "session_id": "test", "entry_orders": []}
+            gateway.is_fractionable.return_value = True
+            gateway.get_open_orders.return_value = []
+            gateway.get_open_positions.return_value = []
+            _assert_etf_fallback(et(9, 47), fetcher)
+            eligible["value"] = True
+            with patch("app.main.AUTOMATIC", automatic), patch.object(manager, "_now_et", return_value=et(9, 47)):
+                with self.assertRaises(EntryDataUnavailableError):
+                    manager._submit_buy(1, 100, "PHASE2", False)
+            gateway.submit_limit_buy.assert_not_called()
+            self.assertIsNone(manager.state["entry_submission_pending"])
+
+    def test_health_buy_is_blocked_until_execution_and_risk_are_integrated(self):
+        with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
+            manager = ExecutionManager(Path(directory) / "paper.json")
+            manager.state = {"ticker": "LLY", "capital_usd": 30, "entry_orders": []}
+            with self.assertRaisesRegex(EntryDataUnavailableError, "riesgo de Salud"):
+                manager._submit_buy(1, 100, "PHASE2", False)
+            gateway.submit_limit_buy.assert_not_called()
+
+    def test_final_etf_submission_requires_health_fallback_and_regular_session(self):
+        decisions = [
+            (et(8, 32), [False] * 5, False),
+            (et(9, 47), [None, False, False, False, False], False),
+            (et(9, 47), [True, False, False, False, False], False),
+            (et(9, 47), [False] * 5, True),
+        ]
+        for now, eligibility, allowed in decisions:
+            with self.subTest(now=now, eligibility=eligibility), TemporaryDirectory() as directory, \
+                 patch("app.main.GATEWAY") as gateway, \
+                 patch("app.main.STATE_ROOT", Path(directory)), \
+                 patch("app.main.adapt_health_data", side_effect=[
+                     assessment_result(value) for value in eligibility
+                 ]):
+                manager = ExecutionManager(Path(directory) / "paper.json")
+                manager.state = {"capital_usd": 30, "ticker": "QLD", "session_id": "test", "entry_orders": []}
+                gateway.is_fractionable.return_value = True
+                gateway.get_open_orders.return_value = []
+                gateway.get_open_positions.return_value = []
+                gateway.submit_limit_buy.return_value = {"id": "entry", "legs": []}
+                with patch.object(manager, "_now_et", return_value=now):
+                    if allowed:
+                        self.assertTrue(manager._submit_buy(1, 100, "PHASE2", False))
+                    else:
+                        with self.assertRaises(EntryDataUnavailableError):
+                            manager._submit_buy(1, 100, "PHASE2", False)
+                        self.assertIsNone(manager.state["entry_submission_pending"])
+                self.assertEqual(gateway.submit_limit_buy.call_count, int(allowed))
+
+    def test_automatic_manager_only_starts_etfs_after_health_rejection(self):
+        for eligibility, allowed in (([True, False, False, False, False], False),
+                                     ([None, False, False, False, False], False),
+                                     ([False] * 5, True)):
+            with self.subTest(eligibility=eligibility), TemporaryDirectory() as directory, \
+                 patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
+                 patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.GATEWAY") as gateway, \
+                 patch("app.main.EXECUTION") as execution, patch("app.main.MARKET") as market, \
+                 patch("app.main.adapt_health_data", side_effect=[
+                     assessment_result(value) for value in eligibility
+                 ] * 2), \
+                 patch("app.main._orb_candidates", return_value=({"QLD": {"score_total": 85, "state": "Operable"}}, [])), \
+                 patch("app.main._recommend", return_value="QLD"):
+                manager = AutomaticManager()
+                manager.state.update({"enabled": True, "last_entry_session": None})
+                execution._now_et.return_value = et(9, 47)
+                execution._parse_et.side_effect = lambda value: datetime.strptime(value, "%H:%M:%S").time()
+                execution._is_active.return_value = False
+                execution.start.return_value = {"started": True}
+                gateway.status.return_value = {"configured": True, "paper": True}
+                gateway.is_trading_day.return_value = True
+                market.snapshot.return_value = orb_market()
+                market.eligible.return_value = True
+                with patch.object(manager, "_entry_indicators", return_value=orb_indicators()):
+                    manager._tick()
+                self.assertEqual(execution.start.call_count, int(allowed))
+                if not allowed:
+                    self.assertEqual(manager.state["last_status"], "LIQUIDEZ")
+
     def test_removed_price_change_filters_allow_qld_and_kre(self):
         indicators = {**orb_indicators(), "qld_change_pct": -1, "kre_change_pct": -1,
                       "us10y_fred_change_bps": 1}
@@ -151,6 +374,7 @@ class AutoSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(HTTPException, "límite Paper"):
             manager.start(request)
 
+    @patch("app.main._assert_etf_fallback", lambda now: None)
     def test_fractional_buy_rounds_down_within_each_phase_budget(self):
         with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
             manager = ExecutionManager(Path(directory) / "paper.json")
@@ -299,6 +523,7 @@ class AutoSafetyTests(unittest.TestCase):
         self.assertIn("USO", candidates)
         self.assertEqual(waiting, [])
 
+    @patch("app.main._assert_etf_fallback", lambda now: None)
     def test_orb_missing_data_then_one_real_submission(self):
         from app.main import ExecutionStartRequest
 
@@ -518,6 +743,7 @@ class AutoSafetyTests(unittest.TestCase):
                         manager._paper_phase2(et(9, 47))
                 gateway.submit_limit_buy.assert_not_called()
 
+    @patch("app.main._assert_etf_fallback", lambda now: None)
     def test_orb_retries_after_spread_recovers_and_submits_once(self):
         with TemporaryDirectory() as directory, patch("app.main.AUTOMATIC") as automatic, \
              patch("app.main.MARKET") as market, patch("app.main.GATEWAY") as gateway:
@@ -547,6 +773,7 @@ class AutoSafetyTests(unittest.TestCase):
             gateway.submit_limit_buy.assert_called_once()
             self.assertEqual(manager.state["phase2"]["status"], "ORDER_SENT")
 
+    @patch("app.main._assert_etf_fallback", lambda now: None)
     def test_uncertain_buy_is_persisted_and_never_automatically_repeated(self):
         with TemporaryDirectory() as directory, patch("app.main.GATEWAY") as gateway:
             path = Path(directory) / "paper.json"
@@ -712,6 +939,7 @@ class AutoSafetyTests(unittest.TestCase):
             self.assertEqual(manager.state["phase2"]["status"], "EVALUATION_ERROR")
             self.assertIn("inválido", manager.state["last_error"])
 
+    @patch("app.main._assert_etf_fallback", lambda now: None)
     def test_submit_timeout_does_not_skip_existing_stop_monitor(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
              patch("app.main.AUTOMATIC") as automatic, patch("app.main.MARKET") as market, \
@@ -907,6 +1135,7 @@ class AutoSafetyTests(unittest.TestCase):
             execution.start.assert_not_called()
             gateway.submit_limit_buy.assert_not_called()
 
+    @patch("app.main._assert_etf_fallback", lambda now: None)
     def test_failed_start_can_retry_without_consuming_daily_guard(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
              patch("app.main.GATEWAY") as gateway, patch("app.main.EXECUTION") as execution, \
@@ -931,6 +1160,7 @@ class AutoSafetyTests(unittest.TestCase):
             self.assertEqual(manager.state["last_entry_session"], "2026-12-23")
             self.assertEqual(execution.start.call_count, 2)
 
+    @patch("app.main._assert_etf_fallback", lambda now: None)
     def test_automatic_orb_waits_for_missing_asset_and_persists_rejections(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
              patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.GATEWAY") as gateway, \
@@ -960,6 +1190,7 @@ class AutoSafetyTests(unittest.TestCase):
             self.assertIn("QLD", execution.start.call_args.kwargs["orb_rejected"])
             self.assertEqual(manager.state["last_entry_session"], "2026-12-23")
 
+    @patch("app.main._assert_etf_fallback", lambda now: None)
     def test_automatic_orb_waits_for_spread_without_using_daily_guard(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
              patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.GATEWAY") as gateway, \
