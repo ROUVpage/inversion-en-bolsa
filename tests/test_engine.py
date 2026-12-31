@@ -455,7 +455,7 @@ class DecisionEngineTests(unittest.TestCase):
                 ticker="QLD", score_total=99, capital_usd=30, eur_per_usd=0.92,
                 indicators=indicators, mode="paper", confirmed=True,
             ), market={"symbols": {
-                ticker: {"last_price": 100.0, "spread_pct": 0.01, "vwap": 99.5}
+                ticker: {"last_price": 100.0, "spread_pct": 0.1 if ticker == "KRE" else 0.01, "vwap": 99.5}
                 for ticker in ("QLD", "USO", "KRE", "TLT")
             }})
             self.assertTrue(result["started"])

@@ -1,12 +1,13 @@
 import json
 import unittest
 from datetime import datetime
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from app.health_position_monitor import (
     ENABLE_PARTIAL_TP,
     ENABLE_TRAILING_STOP,
+    RISK_CONFIG,
     plan_health_position,
     serialize_health_result,
 )
@@ -74,6 +75,7 @@ class HealthPositionMonitorTests(unittest.TestCase):
 
     def test_double_price_closes_even_if_protection_is_unverified(self):
         self.assertFalse(ENABLE_PARTIAL_TP)
+        self.assertFalse(RISK_CONFIG["ENABLE_X2_TRAILING"])
         verify_protection = Mock(return_value={"verified": False, "reason": "Stop no confirmado"})
         below = plan_health_position(
             "LLY", 100, 199.99, orb_low=99.5, vwap=99.0,
@@ -86,12 +88,50 @@ class HealthPositionMonitorTests(unittest.TestCase):
         )
         self.assertEqual(plan["take_profit_x2"], 200)
         self.assertEqual(plan["action"], "CLOSE_TAKE_PROFIT_X2")
+        self.assertFalse(plan["x2_trailing_active"])
         self.assertFalse(plan["protection_verified"])
         self.assertEqual(plan["protection_reason"], "Stop no confirmado")
         self.assertEqual(verify_protection.call_count, 2)
         with self.assertRaises(ValueError):
             plan_health_position("LLY", 100, 200, orb_low=None, vwap=None,
                                  protection={"verified": False})
+
+    def test_x2_trailing_raises_stop_and_closes_only_when_crossed(self):
+        with patch.dict(RISK_CONFIG, {"ENABLE_X2_TRAILING": True}):
+            def evaluate(price, previous=None):
+                return plan_health_position(
+                    "LLY", 100, price, orb_low=99.5, vwap=99.8,
+                    high_water_price=previous["high_water_price"] if previous else None,
+                    prior_stop=previous["stop_loss"] if previous else None,
+                    protection=self.verify_protection(),
+                )
+
+            first = evaluate(200)
+            self.assertTrue(first["x2_trailing_active"])
+            self.assertEqual((first["action"], first["stop_loss"]), ("HOLD", 195))
+            raised = evaluate(220, first)
+            self.assertEqual((raised["action"], raised["stop_loss"]), ("HOLD", 213.4))
+            retraced = evaluate(214, raised)
+            self.assertEqual((retraced["action"], retraced["stop_loss"]), ("HOLD", 213.4))
+            triggered = evaluate(213.4, retraced)
+            self.assertEqual((triggered["action"], triggered["stop_loss"]), ("X2_TRAILING_STOP", 213.4))
+            gap = evaluate(190, raised)
+            self.assertEqual((gap["action"], gap["stop_loss"]), ("X2_TRAILING_STOP", 213.4))
+
+            prior = plan_health_position(
+                "LLY", 100, 200, orb_low=None, vwap=None, prior_stop=198,
+                protection=self.verify_protection(),
+            )
+            self.assertEqual((prior["action"], prior["stop_loss"]), ("HOLD", 198))
+
+    def test_invalid_x2_config_or_config_keys_as_tickers_are_rejected(self):
+        with patch.dict(RISK_CONFIG, {"ENABLE_X2_TRAILING": True, "X2_TRAIL_PCT": 1}):
+            with self.assertRaisesRegex(ValueError, "configuración"):
+                plan_health_position("LLY", 100, 200, orb_low=None, vwap=None,
+                                     protection=self.verify_protection())
+        with self.assertRaisesRegex(ValueError, "Ticker"):
+            plan_health_position("ENABLE_X2_TRAILING", 100, 200, orb_low=None, vwap=None,
+                                 protection=self.verify_protection())
 
     def test_audit_result_uses_confirmed_complete_fills_and_local_times(self):
         et = ZoneInfo("America/New_York")

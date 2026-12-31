@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal, TypedDict
 from zoneinfo import ZoneInfo
 
+from app.health_scoring import HEALTH_PRIORITY
 from app.state_directory import read_state
 
 
@@ -17,6 +18,9 @@ RISK_CONFIG = {
     "ABBV": Decimal("0.0085"),
     "MRK": Decimal("0.0075"),
     "JNJ": Decimal("0.0065"),
+    "ENABLE_X2_TRAILING": False,
+    "X2_FLOOR_PCT": Decimal("1.95"),
+    "X2_TRAIL_PCT": Decimal("0.03"),
 }
 ENABLE_TRAILING_STOP = True
 ENABLE_PARTIAL_TP = False
@@ -34,7 +38,7 @@ def read_monitor_session(state_root: Path, session: str) -> dict[str, Any]:
         raise ValueError("Estado del monitor de Salud inválido.")
     data = sessions.get(session, {})
     if not isinstance(data, dict) or any(
-        ticker not in RISK_CONFIG or not isinstance(item, dict)
+        ticker not in HEALTH_PRIORITY or not isinstance(item, dict)
         for ticker, item in data.items()
     ):
         raise ValueError("Sesión del monitor de Salud inválida.")
@@ -54,8 +58,9 @@ class HealthPositionPlan(TypedDict):
     stop_loss: float
     high_water_price: float
     trailing_active: bool
+    x2_trailing_active: bool
     take_profit_x2: float
-    action: Literal["HOLD", "CLOSE_STOP", "CLOSE_TAKE_PROFIT_X2"]
+    action: Literal["HOLD", "CLOSE_STOP", "CLOSE_TAKE_PROFIT_X2", "X2_TRAILING_STOP"]
     protection_verified: bool
     protection_reason: str | None
 
@@ -80,7 +85,7 @@ def _json_number(value: Decimal, name: str) -> float:
 
 
 def _ticker(ticker: str) -> None:
-    if not isinstance(ticker, str) or ticker not in RISK_CONFIG:
+    if not isinstance(ticker, str) or ticker not in HEALTH_PRIORITY:
         raise ValueError("Ticker de Salud no configurado.")
 
 
@@ -127,15 +132,27 @@ def plan_health_position(
     stop = initial_stop
     if prior_stop is not None:
         stop = max(stop, _positive_number(prior_stop, "El stop previo"))
+    target = entry * 2
+    x2_enabled = RISK_CONFIG["ENABLE_X2_TRAILING"]
+    if not isinstance(x2_enabled, bool):
+        raise ValueError("El estado del trailing x2 debe ser booleano.")
+    x2_trailing_active = x2_enabled and high_water >= target
     trailing_active = enable_trailing and high_water > entry * (1 + TRAILING_RATE)
-    if trailing_active:
+    if x2_trailing_active:
+        floor = _positive_number(RISK_CONFIG["X2_FLOOR_PCT"], "El suelo x2")
+        rate = _positive_number(RISK_CONFIG["X2_TRAIL_PCT"], "La distancia del trailing x2")
+        if not 1 <= floor < 2 or rate >= 1:
+            raise ValueError("La configuración del trailing x2 es inválida.")
+        stop = max(stop, entry * floor, high_water * (1 - rate))
+    elif trailing_active:
         stop = max(stop, high_water * (1 - TRAILING_RATE))
 
-    target = entry * 2
-    action: Literal["HOLD", "CLOSE_STOP", "CLOSE_TAKE_PROFIT_X2"] = "HOLD"
-    if current >= target:
+    action: Literal["HOLD", "CLOSE_STOP", "CLOSE_TAKE_PROFIT_X2", "X2_TRAILING_STOP"] = "HOLD"
+    if x2_trailing_active and current <= stop:
+        action = "X2_TRAILING_STOP"
+    elif not x2_enabled and current >= target:
         action = "CLOSE_TAKE_PROFIT_X2"
-    elif current <= stop:
+    elif not x2_trailing_active and current <= stop:
         action = "CLOSE_STOP"
     return {
         "ticker": ticker, "entry_price": _json_number(entry, "La entrada"),
@@ -143,7 +160,8 @@ def plan_health_position(
         "initial_stop": _json_number(initial_stop, "El stop inicial"),
         "stop_loss": _json_number(stop, "El stop"),
         "high_water_price": _json_number(high_water, "El máximo"),
-        "trailing_active": trailing_active, "take_profit_x2": _json_number(target, "El objetivo"),
+        "trailing_active": trailing_active, "x2_trailing_active": x2_trailing_active,
+        "take_profit_x2": _json_number(target, "El objetivo"),
         "action": action, "protection_verified": verified, "protection_reason": reason,
     }
 

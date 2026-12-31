@@ -130,6 +130,8 @@ def adapt_health_data(
                              if market["price"] is not None and market["vwap"] is not None else None),
         "spread_ok": market["spread"]["pct"] <= threshold if market["spread"] is not None else None,
         "rvol_at_least_one": market["rvol"] >= 1 if market["rvol"] is not None else None,
+        "rvol_at_least_1_5": market["rvol"] >= 1.5 if market["rvol"] is not None else None,
+        "rvol_at_least_2": market["rvol"] >= 2 if market["rvol"] is not None else None,
     })
     evaluation = evaluate_health(predicates, pe)
     missing.extend(evaluation["missing"])

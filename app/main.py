@@ -30,7 +30,7 @@ from app.auth import AuthenticationMiddleware
 from app.auto_scheduler import AutoScheduler, radar_delay
 from app.charts import ChartData
 from app.health_data import adapt_health_data
-from app.health_position_monitor import read_monitor_session
+from app.health_position_monitor import RISK_CONFIG, read_monitor_session
 from app.health_scoring import HEALTH_PRIORITY, select_health
 from app.macro_daily_report import FRED_INDICATOR_FIELDS, LIVE_INDICATOR_FIELDS, MacroDailyReport
 from app.market_data import MAX_DATA_AGE_SECONDS, MAX_ENTRY_PRICE_AGE_SECONDS, MarketData
@@ -2348,7 +2348,7 @@ class DailyAutopilot:
             reason = plan.get("action")
             if reason == "HOLD":
                 continue
-            if reason not in {"CLOSE_STOP", "CLOSE_TAKE_PROFIT_X2"}:
+            if reason not in {"CLOSE_STOP", "CLOSE_TAKE_PROFIT_X2", "X2_TRAILING_STOP"}:
                 raise ValueError("Motivo de salida de Salud inválido.")
 
             def block(message: str) -> None:
@@ -2370,8 +2370,19 @@ class DailyAutopilot:
                     numbers.append(number)
                 entry, current, stop, target = numbers
                 if target != entry * 2 or (reason == "CLOSE_STOP" and (current > stop or current >= target)) \
-                        or (reason == "CLOSE_TAKE_PROFIT_X2" and current < target):
+                        or (reason == "CLOSE_TAKE_PROFIT_X2" and (
+                            RISK_CONFIG["ENABLE_X2_TRAILING"] is not False or current < target)) \
+                        or (reason == "X2_TRAILING_STOP" and (
+                            RISK_CONFIG["ENABLE_X2_TRAILING"] is not True
+                            or plan.get("x2_trailing_active") is not True or current > stop)):
                     raise ValueError("La señal de salida no coincide con sus precios.")
+                if reason == "X2_TRAILING_STOP":
+                    raw_high = plan.get("high_water_price")
+                    if isinstance(raw_high, bool):
+                        raise ValueError("El máximo previo no es verificable.")
+                    high = Decimal(str(raw_high))
+                    if not high.is_finite() or high < target or high < current:
+                        raise ValueError("El máximo previo no confirma el trailing x2.")
             except (TypeError, ValueError, InvalidOperation) as error:
                 block(str(error))
                 continue
@@ -2422,6 +2433,7 @@ class DailyAutopilot:
                         or not -5 <= (now - trade_at).total_seconds() <= 30
                         or not broker_price.is_finite() or broker_price <= 0
                         or (reason == "CLOSE_STOP" and (broker_price > stop or broker_price >= target))
+                        or (reason == "X2_TRAILING_STOP" and broker_price > stop)
                         or (reason == "CLOSE_TAKE_PROFIT_X2" and broker_price < target)):
                     raise ValueError("Alpaca no confirma la señal con un precio reciente.")
                 quantity = _floor_fractional_quantity(broker_qty)
@@ -2431,7 +2443,8 @@ class DailyAutopilot:
                 block(str(error))
                 continue
 
-            suffix = "STOP" if reason == "CLOSE_STOP" else "X2"
+            suffix = {"CLOSE_STOP": "STOP", "CLOSE_TAKE_PROFIT_X2": "X2",
+                      "X2_TRAILING_STOP": "X2TRAIL"}[reason]
             key = f"HEALTH-{now:%Y%m%d}-{ticker}-{suffix}"
             reserved = self._exit_audit_event(now, ticker, reason, "PENDIENTE_ENVIO", "Envío reservado.",
                                               idempotency_key=key, quantity=float(quantity),
@@ -2481,7 +2494,7 @@ class DailyAutopilot:
                     continue
                 key, reason = attempt.get("clave_idempotencia"), attempt.get("motivo")
                 if not isinstance(key, str) or not key or reason not in {
-                    "CLOSE_STOP", "CLOSE_TAKE_PROFIT_X2"
+                    "CLOSE_STOP", "CLOSE_TAKE_PROFIT_X2", "X2_TRAILING_STOP"
                 }:
                     raise ValueError("La orden pendiente de Salud es inválida.")
                 try:
@@ -3085,12 +3098,19 @@ def _recommend(results: dict[str, dict[str, Any]], indicators: dict[str, Any]) -
     operable = [result for result in results.values() if result["state"] == "Operable"]
     if not operable:
         return None
-    eligible = {result["ticker"]: result for result in operable}
-    if "QLD" in eligible and "TLT" in eligible:
-        refuge = any(_compare(indicators.get(rule["field"]), rule) for rule in CONFIG["decision"]["refuge_tlt_conditions"])
-        if refuge:
-            return "TLT"
-    return min(operable, key=lambda result: result["priority"])["ticker"]
+    for result in operable:
+        score, ticker = result.get("score_total"), result.get("ticker")
+        if (isinstance(score, bool) or not isinstance(score, (int, float))
+                or not isinstance(ticker, str) or ticker not in CONFIG["assets"]):
+            raise ValueError("Puntuación ETF no verificable.")
+        try:
+            numeric_score = float(score)
+        except OverflowError as error:
+            raise ValueError("Puntuación ETF no verificable.") from error
+        if not math.isfinite(numeric_score) or not 0 <= numeric_score <= 100:
+            raise ValueError("Puntuación ETF no verificable.")
+    return min(operable, key=lambda result: (-result["score_total"],
+                                              CONFIG["assets"][result["ticker"]]["priority"]))["ticker"]
 
 
 @app.get("/")

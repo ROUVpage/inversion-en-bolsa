@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 from app.auto_scheduler import AutoScheduler
-from app.health_position_monitor import plan_health_position
+from app.health_position_monitor import RISK_CONFIG, plan_health_position
 from app.main import DailyAutopilot
 
 
@@ -214,6 +214,54 @@ class HealthExitTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(result["LLY"], "BLOQUEADA")
         self.gateway.close_position.assert_not_called()
+
+    async def test_x2_trailing_exit_is_audited_and_reconciled_without_duplicates(self):
+        with patch.dict(RISK_CONFIG, {"ENABLE_X2_TRAILING": True}):
+            plan = plan_health_position(
+                "LLY", 100, 213.4, orb_low=99.5, vwap=99.8, high_water_price=220,
+                protection={"verified": True, "reason": None},
+            )
+            suggestions = {"LLY": {**self.suggestions["LLY"], "plan": plan}}
+            self.gateway.market_snapshot.return_value.latest_trade.price = 213.4
+            with patch.dict(os.environ, {"AUTO_TRADE_ENABLED": "false"}):
+                self.assertEqual(self.autopilot.execute_exit_suggestions(
+                    NOW, suggestions, self.gateway, paper_execution_enabled=True
+                )["LLY"], "BLOQUEADA")
+            self.gateway.close_position.assert_not_called()
+            with patch.dict(os.environ, {"AUTO_TRADE_ENABLED": "true"}):
+                first = self.autopilot.execute_exit_suggestions(
+                    NOW, suggestions, self.gateway, paper_execution_enabled=True
+                )
+                second = self.autopilot.execute_exit_suggestions(
+                    NOW, suggestions, self.gateway, paper_execution_enabled=True
+                )
+                self.assertEqual((first["LLY"], second["LLY"]), ("PARCIAL", "DUPLICADA"))
+                self.gateway.get_order.return_value = {
+                    "id": "broker-order", "symbol": "LLY", "side": "sell", "status": "filled",
+                }
+                self.autopilot.reconcile_exit_orders(NOW, self.gateway)
+            self.gateway.close_position.assert_called_once_with("LLY")
+            attempt = self.records()[0]["salidas_automaticas"][0]
+            self.assertEqual((attempt["motivo"], attempt["estado"]), ("X2_TRAILING_STOP", "EJECUTADA"))
+
+    async def test_stale_x2_mode_or_unverified_high_blocks_exit(self):
+        with patch.dict(RISK_CONFIG, {"ENABLE_X2_TRAILING": True}):
+            stale = self.autopilot.execute_exit_suggestions(
+                NOW, self.suggestions, self.gateway, paper_execution_enabled=True
+            )
+            self.assertEqual(stale["LLY"], "BLOQUEADA")
+            plan = plan_health_position(
+                "LLY", 100, 213.4, orb_low=99.5, vwap=99.8, high_water_price=220,
+                protection={"verified": True, "reason": None},
+            )
+            plan["high_water_price"] = 199
+            suggestions = {"LLY": {**self.suggestions["LLY"], "plan": plan}}
+            invalid = self.autopilot.execute_exit_suggestions(
+                NOW, suggestions, self.gateway, paper_execution_enabled=True
+            )
+            self.assertEqual(invalid["LLY"], "BLOQUEADA")
+        self.gateway.close_position.assert_not_called()
+        self.assertIn("máximo previo", self.records()[0]["salidas_automaticas"][-1]["eventos"][-1]["detalle"])
 
 
 if __name__ == "__main__":

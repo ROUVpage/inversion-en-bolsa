@@ -367,6 +367,7 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(live_indicators["uso_spread_pct"], 0.01)
             self.assertFalse(live_indicators["uso_above_vwap"])
             return {"ticker": ticker, "priority": SYMBOLS.index(ticker), "state": "Operable",
+                    "score_total": {"QLD": 99, "USO": 85, "KRE": 70, "TLT": 80}[ticker],
                     "microstructure_failures": []}
 
         with patch("app.main.MARKET", self.market), \

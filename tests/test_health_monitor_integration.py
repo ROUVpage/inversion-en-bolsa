@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 from app.auto_scheduler import AutoScheduler
+from app.health_position_monitor import RISK_CONFIG
 from app.main import DailyAutopilot, app, lifespan
 
 
@@ -140,6 +141,36 @@ class HealthMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.scheduler.schedule_phase3(et(16, 6))
         self.assertIn("cierre total", self.scheduler.health_position_error)
         self.assertIsNone(json.loads(path.read_text(encoding="utf-8"))[0]["resultado_final"])
+
+    async def test_x2_trailing_survives_restart_and_audit_records_confirmed_reason(self):
+        with patch.dict(RISK_CONFIG, {"ENABLE_X2_TRAILING": True}):
+            self.snapshot["positions"] = [self.position(et(10, 0), 200)]
+            await self.scheduler.schedule_health_positions(et(10, 0))
+            self.assertEqual((self.monitor_state()["plan"]["action"], self.monitor_state()["plan"]["stop_loss"]),
+                             ("HOLD", 195))
+            self.snapshot["positions"] = [self.position(et(10, 0, 4), 220)]
+            await self.scheduler.schedule_health_positions(et(10, 0, 4))
+            self.assertEqual(self.monitor_state()["plan"]["stop_loss"], 213.4)
+
+            restarted = AutoScheduler(self.root, self.gateway, self.autopilot, MagicMock(),
+                                      state_root=self.root, health_position_provider=self.provider)
+            self.snapshot["positions"] = [self.position(et(10, 0, 8), 214)]
+            await restarted.schedule_health_positions(et(10, 0, 8))
+            self.assertEqual((self.monitor_state()["plan"]["action"], self.monitor_state()["plan"]["stop_loss"]),
+                             ("HOLD", 213.4))
+            self.snapshot["positions"] = [self.position(et(10, 0, 12), 213.4)]
+            await restarted.schedule_health_positions(et(10, 0, 12))
+            self.assertEqual(self.monitor_state()["plan"]["action"], "X2_TRAILING_STOP")
+
+            self.snapshot["positions"] = []
+            closed = self.closed_position()
+            closed["exit_reason"] = "X2_TRAILING_STOP"
+            self.snapshot["closed_positions"] = [closed]
+            restarted._now_et = Mock(return_value=et(16, 5))
+            await restarted.schedule_phase3(et(16, 5))
+            records = json.loads((self.root / "data" / "audit_log.json").read_text(encoding="utf-8"))
+            self.assertEqual(records[0]["salida_sugerida"], "X2_TRAILING_STOP")
+            self.assertEqual(records[0]["resultado_final"]["exit_reason"], "X2_TRAILING_STOP")
 
 
 if __name__ == "__main__":

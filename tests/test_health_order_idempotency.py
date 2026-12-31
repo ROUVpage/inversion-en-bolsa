@@ -2,7 +2,7 @@ import unittest
 from datetime import date
 from unittest.mock import Mock
 
-from app.health_scoring import HEALTH_PRIORITY
+from app.health_scoring import HARD_GATES, HEALTH_PRIORITY
 from app.main import plan_health_order
 
 
@@ -12,6 +12,7 @@ def evaluations(*eligible):
             "eligible": ticker in eligible, "score_total": 85 if ticker in eligible else 55,
             "veto": False, "missing": [], "ready": True, "trading_safe": True,
             "missing_fields": [], "source_fallbacks": {},
+            "hard_gates": {key: True for key in HARD_GATES},
         }
         for ticker in HEALTH_PRIORITY
     }
@@ -63,6 +64,14 @@ class HealthOrderPlanTests(unittest.TestCase):
         other_ticker = plan_health_order(evaluations("ABBV"), self.day, keys, True)
         self.assertEqual(other_ticker["action"], "BLOCK")
         self.assertFalse(other_ticker["allow_etf_fallback"])
+
+    def test_plans_highest_score_before_priority(self):
+        assessments = evaluations("LLY", "ABBV")
+        assessments["LLY"]["score_total"] = 65
+        assessments["ABBV"]["score_total"] = 82
+        plan = plan_health_order(assessments, self.day, set(), True)
+        self.assertEqual((plan["action"], plan["ticker"]), ("BUY_HEALTH", "ABBV"))
+        self.assertFalse(plan["allow_etf_fallback"])
 
     def test_fallback_requires_complete_safe_evaluation_and_no_prior_health_buy(self):
         self.assertEqual(plan_health_order(evaluations(), self.day, set(), True)["action"], "ETF_FALLBACK")

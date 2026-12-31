@@ -37,7 +37,24 @@ class HealthDataTests(unittest.TestCase):
         self.assertTrue(result["ready"])
         self.assertEqual(result["missing_fields"], [])
         self.assertFalse(result["trading_safe"])
-        self.assertEqual(result["evaluation"]["score_total"], 100)
+        self.assertEqual(result["evaluation"]["score_total"], 90)
+
+    def test_rvol_thresholds_are_cumulative_at_the_exact_boundaries(self):
+        for rvol, score in ((0.99, 85), (1.0, 90), (1.49, 90), (1.5, 95), (1.99, 95), (2.0, 100)):
+            with self.subTest(rvol=rvol):
+                arguments = copy.deepcopy(self.arguments)
+                arguments["alpaca"]["rvol"]["value"] = rvol
+                result = adapt_health_data("LLY", self.now, **arguments)
+                self.assertEqual(result["evaluation"]["score_total"], score)
+                self.assertTrue(result["ready"])
+
+    def test_missing_rvol_cannot_be_substituted_by_evidence(self):
+        arguments = copy.deepcopy(self.arguments)
+        del arguments["alpaca"]["rvol"]
+        result = adapt_health_data("LLY", self.now, **arguments)
+        self.assertFalse(result["ready"])
+        self.assertIsNone(result["evaluation"]["score_total"])
+        self.assertIn("rvol", result["missing_fields"])
 
     def test_missing_field_blocks_and_valid_fallback_is_recorded(self):
         arguments = copy.deepcopy(self.arguments)

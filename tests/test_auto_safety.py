@@ -10,10 +10,10 @@ from zoneinfo import ZoneInfo
 
 from app.alpaca_client import AlpacaGateway
 from app.health_data import adapt_health_data
-from app.health_scoring import SCORE_RULES
+from app.health_scoring import HARD_GATES, SCORE_RULES
 from fastapi import HTTPException
 
-from app.main import AutomaticManager, AutomaticModeRequest, DailyAutopilot, EntryDataUnavailableError, EntryVetoError, ExecutionManager, _assert_etf_fallback, _eligible_results, _health_assessment, _orb_candidates, automatic_configure
+from app.main import AutomaticManager, AutomaticModeRequest, DailyAutopilot, EntryDataUnavailableError, EntryVetoError, ExecutionManager, _assert_etf_fallback, _eligible_results, _health_assessment, _orb_candidates, _recommend, automatic_configure
 
 
 ET = ZoneInfo("America/New_York")
@@ -41,11 +41,12 @@ def assessment_result(eligible):
     return {
         "ready": True, "trading_safe": True, "missing_fields": [], "source_fallbacks": {},
         "market": {},
-        "evaluation": {"eligible": eligible, "score_total": 85 if eligible else 55, "veto": False, "missing": []},
+        "evaluation": {"eligible": eligible, "score_total": 85 if eligible else 55, "veto": False, "missing": [],
+                       "hard_gates": {key: True for key in HARD_GATES}},
     }
 
 
-def source_contract(ticker, now, *, eligible=False, missing=None, fallback=False):
+def source_contract(ticker, now, *, eligible=False, missing=None, fallback=False, weaker=False):
     stamp = now.isoformat()
     market = {
         "price": {"value": 100, "as_of": stamp},
@@ -58,9 +59,12 @@ def source_contract(ticker, now, *, eligible=False, missing=None, fallback=False
         del market[missing]
     yahoo = {"price": market.pop("price")} if fallback else {}
     source_names = ("sec_8k", "yahoo_news", "fda", "cms") if ticker == "UNH" else ("sec_8k", "yahoo_news", "fda")
+    evidence = {key: eligible for rules in SCORE_RULES.values() for key in rules}
+    if weaker:
+        evidence["outperforms_xlv"] = False
     return adapt_health_data(
         ticker, now, alpaca=market, yahoo=yahoo,
-        evidence={key: eligible for rules in SCORE_RULES.values() for key in rules},
+        evidence=evidence,
         evidence_as_of=stamp,
         pe={"current": 15 if eligible else 25, "historical_mean": 20, "current_as_of": stamp},
         veto_sources={name: {"veto": False, "checked_at": stamp, "coverage_hours": 48} for name in source_names},
@@ -134,7 +138,9 @@ class AutoSafetyTests(unittest.TestCase):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
              patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.GATEWAY") as gateway, \
              patch("app.main.EXECUTION") as execution:
-            fetcher = MagicMock(side_effect=lambda ticker, now: source_contract(ticker, now, eligible=ticker == "ABBV"))
+            fetcher = MagicMock(side_effect=lambda ticker, now: source_contract(
+                ticker, now, eligible=ticker in ("LLY", "ABBV"), weaker=ticker == "LLY",
+            ))
             automatic = AutomaticManager(health_fetcher=fetcher)
             automatic.state["enabled"] = True
             execution._now_et.return_value = et(9, 47)
@@ -144,6 +150,9 @@ class AutoSafetyTests(unittest.TestCase):
             gateway.is_trading_day.return_value = True
             automatic._tick()
             self.assertEqual(automatic.state["health_priority"]["ticker"], "ABBV")
+            self.assertTrue(automatic.state["health_evaluations"]["LLY"]["eligible"])
+            self.assertGreater(automatic.state["health_evaluations"]["ABBV"]["score_total"],
+                               automatic.state["health_evaluations"]["LLY"]["score_total"])
             execution.start.assert_not_called()
             gateway.submit_limit_buy.assert_not_called()
 
@@ -151,8 +160,10 @@ class AutoSafetyTests(unittest.TestCase):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"AUTO_TRADE_ENABLED": "true"}), \
              patch("app.main.STATE_ROOT", Path(directory)), patch("app.main.GATEWAY") as gateway, \
              patch("app.main.EXECUTION") as execution, patch("app.main.MARKET") as market, \
-             patch("app.main._orb_candidates", return_value=({"QLD": {"score_total": 85, "state": "Operable"}}, [])), \
-             patch("app.main._recommend", return_value="QLD"):
+             patch("app.main._orb_candidates", return_value=({
+                 "QLD": {"ticker": "QLD", "score_total": 70, "state": "Operable"},
+                 "TLT": {"ticker": "TLT", "score_total": 85, "state": "Operable"},
+             }, [])):
             fetcher = MagicMock(side_effect=lambda ticker, now: source_contract(ticker, now))
             automatic = AutomaticManager(health_fetcher=fetcher)
             automatic.state["enabled"] = True
@@ -172,7 +183,21 @@ class AutoSafetyTests(unittest.TestCase):
                 restarted._tick()
             self.assertEqual(automatic.state["health_priority"]["status"], "etf_fallback")
             execution.start.assert_called_once()
+            self.assertEqual(execution.start.call_args.args[0].ticker, "TLT")
             self.assertEqual(automatic.state["last_entry_session"], "2026-12-23")
+
+    def test_etf_ranking_uses_configured_priority_only_to_break_score_ties(self):
+        results = {
+            "TLT": {"ticker": "TLT", "score_total": 85, "state": "Operable"},
+            "QLD": {"ticker": "QLD", "score_total": 85, "state": "Operable"},
+            "USO": {"ticker": "USO", "score_total": 90, "state": "En Veto"},
+        }
+        self.assertEqual(_recommend(results, {}), "QLD")
+        results["TLT"]["score_total"] = 86
+        self.assertEqual(_recommend(results, {}), "TLT")
+        results["TLT"]["score_total"] = float("nan")
+        with self.assertRaises(ValueError):
+            _recommend(results, {})
 
     def test_injected_provider_is_checked_again_before_etf_order(self):
         with TemporaryDirectory() as directory, patch("app.main.STATE_ROOT", Path(directory)), \
